@@ -193,13 +193,41 @@ _warn_pam_dryrun() {
     fi
 }
 
+# Which duress TRIGGERS are actually installed (filesystem checks — no daemon
+# needed). Paths are env-overridable for tests. Files under /root need root to
+# read, so a non-root status shows "unknown" rather than a false "not installed".
+_armed_triggers() {
+    local bootf="${DURESSD_INITCPIO_INSTALL:-/etc/initcpio/install}/duress"
+    local pamf="${DURESSD_PAM_FILE:-/etc/pam.d/system-auth}"
+    local sshf="${DURESSD_SSH_AUTHKEYS:-/root/.ssh/authorized_keys}"
+    local boot pam ssh
+    _tristate() {
+        case "$1" in
+            yes) printf '%s' "${GRN}armed${RST}" ;;
+            no)  printf '%s' "${DIM}not installed${RST}" ;;
+            *)   printf '%s' "${YLW}unknown (run as root)${RST}" ;;
+        esac
+    }
+    [[ -f "$bootf" ]] && boot=yes || boot=no
+    if   [[ -r "$pamf" ]]; then grep -qF 'pam-duress' "$pamf" 2>/dev/null && pam=yes || pam=no
+    elif [[ -e "$pamf" ]]; then pam=unknown; else pam=no; fi
+    if   [[ -r "$sshf" ]]; then grep -qF 'duressd trigger-remote' "$sshf" 2>/dev/null && ssh=yes || ssh=no
+    elif [[ -e "$sshf" ]]; then ssh=unknown; else ssh=no; fi
+
+    echo >&2
+    echo -e "  ${DIM}── Triggers installed ──────────────────────${RST}" >&2
+    printf '  %-30s %s\n' "Boot hook (initramfs):" "$(_tristate "$boot")" >&2
+    printf '  %-30s %s\n' "PAM login:"             "$(_tristate "$pam")"  >&2
+    printf '  %-30s %s\n' "SSH remote:"            "$(_tristate "$ssh")"  >&2
+}
+
 # ── status ────────────────────────────────────────────────────────────────────
 cmd_status() {
     section "Daemon status"
     local result
     result=$(send_cmd "$CYN" STATUS) || return 1
 
-    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wba="" whk="" wcd=""
+    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wba="" whk="" wsb="" wcd=""
     for pair in $result; do
         case "${pair%%=*}" in
             state)                 state="${pair#*=}" ;;
@@ -210,6 +238,7 @@ cmd_status() {
             wipe_full_device)      wfd="${pair#*=}" ;;
             wipe_boot_artifacts)   wba="${pair#*=}" ;;
             wipe_hardware_keys)    whk="${pair#*=}" ;;
+            wipe_secureboot_keys)  wsb="${pair#*=}" ;;
             wipe_countdown)        wcd="${pair#*=}" ;;
         esac
     done
@@ -227,8 +256,10 @@ cmd_status() {
     printf '  %-30s %s\n' "Overwrite LUKS header:" "${olh:-false}" >&2
     printf '  %-30s %s\n' "Wipe boot artifacts:"   "${wba:-false}" >&2
     printf '  %-30s %s\n' "Wipe hardware keys:"    "${whk:-false}" >&2
+    printf '  %-30s %s\n' "Wipe Secure Boot keys:" "${wsb:-false}" >&2
     printf '  %-30s %s\n' "Wipe full device(s):"   "${wfd:-false}" >&2
     printf '  %-30s %s\n' "Countdown (s):"         "${wcd:-0}" >&2
+    _armed_triggers
     echo >&2
     _warn_pam_dryrun
 }
@@ -312,11 +343,31 @@ cmd_configure() {
     info "  Clears the TPM so a TPM-sealed unlock key can never be reused."
     echo >&2
 
+    local wipe_secureboot_keys
+    wipe_secureboot_keys=$(yn_bool "$(ask \
+        "Phase 1.7 — clear Secure Boot keys (PK/KEK/db)?  opt-in, risky        [y/N]: ")")
+    if [[ "$wipe_secureboot_keys" == true ]]; then
+        warn "  Secure Boot keys cleared — the machine will NOT Secure-Boot until keys"
+        warn "  are re-enrolled. IRREVERSIBLE and best-effort (needs efitools/sbctl +"
+        warn "  Setup Mode). luksErase already destroys the data regardless."
+    else
+        info "  Leaves Secure Boot intact (safe default; your sbctl setup survives)."
+    fi
+    echo >&2
+
     local wipe_full_device
     wipe_full_device=$(yn_bool "$(ask \
         "Phase 3 — overwrite entire parent block device(s) + RAID teardown?   [y/N]: ")")
-    [[ "$wipe_full_device" == true ]] && \
-        warn "Phase 3 can take many minutes — it overwrites every sector."
+    if [[ "$wipe_full_device" == true ]]; then
+        local _b _gib _mins
+        _b=$(lsblk -bdno SIZE,TYPE 2>/dev/null | awk '$2=="disk"{s+=$1} END{print s+0}')
+        _gib=$(( _b / 1024 / 1024 / 1024 ))
+        _mins=$(( _b / 1024 / 1024 / 100 / 60 ))     # ~100 MB/s, conservative estimate
+        warn "Phase 3 overwrites EVERY sector of all parent disks: ~${_gib} GiB total."
+        warn "At ~100 MB/s that is roughly ${_mins} min — far longer on HDD/USB, and it"
+        warn "likely will NOT finish under duress. luksErase (Phase 1) already makes the"
+        warn "data irrecoverable; Phase 3 only adds deniability. Leave OFF unless sure."
+    fi
     echo >&2
 
     local wipe_countdown
@@ -353,6 +404,7 @@ cmd_configure() {
         "$wipe_countdown" \
         "$wipe_boot_artifacts" \
         "$wipe_hardware_keys" \
+        "$wipe_secureboot_keys" \
         ${cur_arg[@]+"${cur_arg[@]}"}
 }
 
@@ -453,7 +505,9 @@ cmd_trigger_remote() {
     if [[ "$dry" == true ]]; then
         send_cmd "$GRN" TRIGGER_DRYRUN "$(b64 "$pass")"
     else
-        send_cmd "$RED" TRIGGER "$(b64 "$pass")"
+        # 'remote' mode: a network blip during the countdown must NOT abort the
+        # wipe (unlike the interactive trigger, where Ctrl-C/disconnect aborts).
+        send_cmd "$RED" TRIGGER "$(b64 "$pass")" remote
     fi
 }
 

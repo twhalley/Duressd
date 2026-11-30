@@ -164,3 +164,31 @@ _cfg_stubs() {
     assert_ok
     assert_output_contains "same as the current"
 }
+
+# ── status: armed-triggers panel + Secure Boot field ──────────────────────────
+@test "status lists installed triggers (boot/pam/ssh) from the filesystem" {
+    export DURESSD_INITCPIO_INSTALL="$DURESSD_TESTROOT/initcpio"
+    mkdir -p "$DURESSD_INITCPIO_INSTALL"; : > "$DURESSD_INITCPIO_INSTALL/duress"   # boot armed
+    export DURESSD_PAM_FILE="$DURESSD_TESTROOT/system-auth"
+    printf 'auth optional pam_exec.so expose_authtok /usr/local/lib/duressd/pam-duress\n' > "$DURESSD_PAM_FILE"
+    export DURESSD_SSH_AUTHKEYS="$DURESSD_TESTROOT/authkeys"; : > "$DURESSD_SSH_AUTHKEYS"  # exists, no duress line
+    REPLY_WIRE='OK\tstate=IDLE configured=true password_type=custom wipe_secureboot_keys=false\n'
+    run cmd_status
+    assert_ok
+    assert_output_contains "Triggers installed"
+    assert_output_contains "Boot hook"
+    assert_output_contains "armed"
+    assert_output_contains "Secure Boot"     # the new status field
+}
+
+# ── configure: full-device wipe shows a strong ETA warning (S5) ────────────────
+@test "configure warns strongly when full-device wipe is chosen" {
+    PI="$DURESSD_TESTROOT/pi"; printf '0' > "$PI"
+    PASS_Q=( "my-luks-pass" )
+    read_pass() { local i; i=$(<"$PI"); printf '%s' "${PASS_Q[$i]}"; printf '%s' "$(( i + 1 ))" > "$PI"; }
+    ask() { case "$1" in *Choice*) printf '1' ;; *"Phase 3"*) printf 'y' ;; *Countdown*) printf '0' ;; *) printf 'n' ;; esac; }
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=false\n'; return 0; }
+    run cmd_configure
+    assert_ok
+    assert_output_contains "likely will NOT finish"
+}
