@@ -46,6 +46,24 @@ teardown() { teardown_stubs; }
     assert_output_contains "luksChangeKey"
 }
 
+@test "change_passphrase REFUSES a too-short new passphrase (no downgrade to a weak pin)" {
+    export STUB_VERIFY_RC=0
+    argv=( "$(b64 oldpass)" "$(b64 short1)" )     # 6 chars < 8
+    run cmd_change_passphrase
+    assert_fail
+    assert_output_contains "too short"
+    run grep -E 'luksErase|luksFormat' "$DURESSD_STUB_LOG"
+    assert_fail                                   # keyslot untouched
+}
+
+@test "change_passphrase allows a short new passphrase when DURESSD_ALLOW_WEAK=1" {
+    export STUB_VERIFY_RC=0 DURESSD_ALLOW_WEAK=1
+    argv=( "$(b64 oldpass)" "$(b64 short1)" )
+    run cmd_change_passphrase
+    assert_ok
+    assert_output_contains "changed successfully"
+}
+
 # ── cmd_unconfigure ───────────────────────────────────────────────────────────
 @test "unconfigure REFUSES a wrong passphrase and does NOT erase anything" {
     export STUB_VERIFY_RC=1

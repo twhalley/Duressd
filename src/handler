@@ -1117,6 +1117,13 @@ cmd_change_passphrase() {
     old_pass=$(printf '%s' "${argv[0]}" | base64 -d)
     new_pass=$(printf '%s' "${argv[1]}" | base64 -d)
 
+    # Authoritative minimum-strength check — change-passphrase must NOT be a way to
+    # downgrade to a weak (remotely-typeable) duress pin that configure would reject.
+    local minlen="${DURESSD_MIN_PASSPHRASE:-8}"
+    if (( ${#new_pass} < minlen )) && [[ "${DURESSD_ALLOW_WEAK:-}" != 1 ]]; then
+        die "New passphrase too short (${#new_pass} chars; minimum ${minlen}) — a weak pin is a remote-wipe risk (set DURESSD_ALLOW_WEAK=1 to override)"
+    fi
+
     prog 20 "Verifying current passphrase"
     verify_passphrase "$old_pass" || die "Current passphrase incorrect"
 
@@ -1163,6 +1170,11 @@ run_trigger() {
 
     prog 3 "Passphrase accepted — starting destructive wipe"
     wipe_real
+    # Reached only when the machine did NOT power off (DURESSD_NO_POWEROFF, e.g.
+    # tests/automation). In production phase 4 powers off before we get here. Emit
+    # a terminal OK so the client sees an explicit completion rather than a dropped
+    # connection (which the CLI now, correctly, treats as failure).
+    ok "Wipe complete — all phases finished"
 }
 
 # ── DRY-RUN handler ───────────────────────────────────────────────────────────

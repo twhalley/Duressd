@@ -108,7 +108,12 @@ send_cmd() {
         return 1
     fi
 
-    local rc=0
+    # Pessimistic by default: success is reported ONLY when the daemon sends an
+    # explicit OK. A command that returns neither OK nor ERROR — a crashed daemon,
+    # a socat timeout, a dropped connection, an empty/garbled response — MUST be
+    # treated as failure, not success. (Reporting "verified" when nothing was
+    # verified is exactly how a wrong passphrase could appear to pass.)
+    local rc=1 saw=""
     while IFS=$'\t' read -r type rest; do
         case "$type" in
             PROGRESS)
@@ -126,15 +131,19 @@ send_cmd() {
                 printf '\n' >&2
                 echo -e "${color}  ✔  ${RST}${rest}" >&2
                 echo "$rest"
+                rc=0; saw=1
                 ;;
             ERROR)
                 printf '\n' >&2
                 echo -e "${RED}  ✘  Error: ${rest}${RST}" >&2
-                rc=1
+                rc=1; saw=1
                 ;;
         esac
     done < <(printf '%s\n' "$line" | socat -t "$SOCAT_LINGER" - "UNIX-CONNECT:${SOCKET}" 2>/dev/null)
 
+    # Neither OK nor ERROR → the daemon never completed the command. Fail loudly
+    # rather than silently returning success.
+    [[ -z "$saw" ]] && echo -e "${RED}  ✘  No response from daemon (command: ${cmd})${RST}" >&2
     return $rc
 }
 
@@ -247,22 +256,28 @@ cmd_configure() {
             ;;
         2)
             password_type=custom
-            duress_pass=$(read_pass "Duress passphrase: ")
-            local confirm
-            confirm=$(read_pass "Confirm duress passphrase: ")
-            if [[ "$duress_pass" != "$confirm" ]]; then
-                bad "Passphrases do not match."; return 1
-            fi
             # Require a minimum-strength duress passphrase. A weak pin is dangerous:
             # with the PAM login trigger + SSH password auth it becomes remotely
             # typeable, so a short/guessable pin is a network-reachable self-destruct.
-            local minlen="${DURESSD_MIN_PASSPHRASE:-8}"
-            if (( ${#duress_pass} < minlen )) && [[ "${DURESSD_ALLOW_WEAK:-}" != 1 ]]; then
-                bad "Duress passphrase too short (${#duress_pass} chars; minimum ${minlen})."
-                warn "A weak duress pin is a remote-wipe risk — especially with the PAM login trigger."
-                info "Use a longer passphrase, or set DURESSD_ALLOW_WEAK=1 to override (not advised)."
-                return 1
-            fi
+            local minlen="${DURESSD_MIN_PASSPHRASE:-8}" attempts=0 confirm
+            # Re-prompt on a typo or a too-short pin rather than discarding every
+            # wipe-option answer collected below; give up after a few tries.
+            while true; do
+                duress_pass=$(read_pass "Duress passphrase: ")
+                confirm=$(read_pass "Confirm duress passphrase: ")
+                if [[ "$duress_pass" != "$confirm" ]]; then
+                    bad "Passphrases do not match — try again."
+                elif (( ${#duress_pass} < minlen )) && [[ "${DURESSD_ALLOW_WEAK:-}" != 1 ]]; then
+                    bad "Duress passphrase too short (${#duress_pass} chars; minimum ${minlen})."
+                    warn "A weak duress pin is a remote-wipe risk — especially with the PAM login trigger."
+                    info "Use a longer passphrase, or set DURESSD_ALLOW_WEAK=1 to override (not advised)."
+                else
+                    break
+                fi
+                if (( ++attempts >= 3 )); then
+                    bad "Too many attempts — aborting configure."; return 1
+                fi
+            done
             good "Password type: custom (Argon2id hash will be stored)"
             ;;
         *)
@@ -1050,7 +1065,7 @@ cmd_health() {
         ok)   good "All checks passed — system ready" ;;
         warn) warn "Health check complete — some warnings" ;;
         fail) bad  "One or more checks failed — see above" ;;
-        *)    warn "No response from daemon" ;;
+        *)    bad  "No response from daemon — is the service running?"; rc=1 ;;
     esac
     _warn_pam_dryrun
     echo >&2
@@ -1063,19 +1078,29 @@ cmd_change_passphrase() {
     info "Only available for password type 'custom' (Argon2id)."
     info "For LUKS type, use: cryptsetup luksChangeKey <device>"
     echo >&2
-    local old_pass new_pass confirm
+    local old_pass new_pass confirm minlen="${DURESSD_MIN_PASSPHRASE:-8}" attempts=0
     old_pass=$(read_pass "Current duress passphrase: ")
     echo >&2
-    new_pass=$(read_pass "New duress passphrase: ")
-    echo >&2
-    confirm=$(read_pass "Confirm new passphrase: ")
-    echo >&2
-    if [[ "$new_pass" != "$confirm" ]]; then
-        bad "New passphrases do not match."; return 1
-    fi
-    if [[ "$new_pass" == "$old_pass" ]]; then
-        bad "New passphrase is the same as the current one."; return 1
-    fi
+    # Re-prompt on a typo / reuse / weak pin rather than aborting outright.
+    while true; do
+        new_pass=$(read_pass "New duress passphrase: ")
+        echo >&2
+        confirm=$(read_pass "Confirm new passphrase: ")
+        echo >&2
+        if [[ "$new_pass" != "$confirm" ]]; then
+            bad "New passphrases do not match — try again."
+        elif [[ "$new_pass" == "$old_pass" ]]; then
+            bad "New passphrase is the same as the current one — choose a different one."
+        elif (( ${#new_pass} < minlen )) && [[ "${DURESSD_ALLOW_WEAK:-}" != 1 ]]; then
+            bad "New passphrase too short (${#new_pass} chars; minimum ${minlen})."
+            info "Set DURESSD_ALLOW_WEAK=1 to override (not advised)."
+        else
+            break
+        fi
+        if (( ++attempts >= 3 )); then
+            bad "Too many attempts — aborting."; return 1
+        fi
+    done
     info "Replacing Argon2id keyslot — this may take ~3 s…"
     send_cmd "$CYN" CHANGE_PASSPHRASE "$(b64 "$old_pass")" "$(b64 "$new_pass")"
 }
@@ -1105,20 +1130,29 @@ cmd_passgen() {
             info "Hex passphrase (32 chars):"
             ;;
         3)
-            local wordfile=/usr/share/dict/words
+            local wordfile="${DURESSD_WORDLIST:-/usr/share/dict/words}"
             if [[ ! -f "$wordfile" ]]; then
-                bad "/usr/share/dict/words not found"
+                bad "word list not found: $wordfile"
                 info "Install a word list:  apt install wamerican  /  pacman -S words"
+                info "(or point DURESSD_WORDLIST at your own list)"
                 return 1
             fi
             local word_count
             word_count=$(wc -l < "$wordfile")
-            local -a words=()
-            for (( i=0; i<4; i++ )); do
+            if (( word_count < 1 )); then
+                bad "Word list '$wordfile' is empty"; return 1
+            fi
+            # Keep drawing until we have 4 non-empty words — a blank line in the
+            # list must never silently shorten the passphrase. Bound the attempts.
+            local -a words=(); local tries=0
+            while (( ${#words[@]} < 4 )); do
                 local idx=$(( 0x$(openssl rand -hex 3) % word_count + 1 ))
                 local w
                 w=$(sed -n "${idx}p" "$wordfile" | tr -d "'" | tr '[:upper:]' '[:lower:]' | tr -d '\n')
                 [[ -n "$w" ]] && words+=("$w")
+                if (( ++tries > 64 )); then
+                    bad "Could not draw 4 usable words from '$wordfile'"; return 1
+                fi
             done
             pass=$(IFS=-; echo "${words[*]}")
             info "Diceware passphrase (4 words):"
@@ -1134,6 +1168,7 @@ cmd_passgen() {
 # ── logs ──────────────────────────────────────────────────────────────────────
 cmd_logs() {
     local n="${1:-50}"
+    [[ "$n" =~ ^[0-9]+$ ]] || n=50          # guard: journalctl -n needs an integer
     section "duressd service logs (last ${n} lines)"
     echo >&2
     if ! command -v journalctl &>/dev/null; then
@@ -1160,13 +1195,27 @@ cmd_install_shortcuts() {
     local desktop_dir="${HOME:-/root}/Desktop"
     install -d "$desktop_dir"
 
-    cat > "$desktop_dir/duressd-test.desktop" <<'DESK'
+    # Pick a terminal emulator that actually EXISTS: `x-terminal-emulator` is a
+    # Debian update-alternatives name and is absent on Arch/Fedora/etc, so the old
+    # launchers silently did nothing there. Honour DURESSD_TERMINAL, else probe the
+    # common ones (all of these take `-e CMD`). konsole first for KDE.
+    local term="" t
+    for t in "${DURESSD_TERMINAL:-}" konsole alacritty foot kitty xterm x-terminal-emulator; do
+        [[ -n "$t" ]] && command -v "$t" &>/dev/null && { term="$t"; break; }
+    done
+    if [[ -z "$term" ]]; then
+        bad "No terminal emulator found (tried konsole, alacritty, foot, kitty, xterm)."
+        info "Install one, or set DURESSD_TERMINAL to your terminal, and re-run."
+        return 1
+    fi
+
+    cat > "$desktop_dir/duressd-test.desktop" <<DESK
 [Desktop Entry]
 Version=1.0
 Type=Application
 Name=Duress — TEST Wipe
 Comment=Non-destructive dry run of the wipe chain (safe)
-Exec=x-terminal-emulator -e sh -c 'duressd test; read -rp "Press Enter to close" _'
+Exec=$term -e sh -c 'duressd test; read -rp "Press Enter to close" _'
 Icon=security-high
 Terminal=false
 Categories=Security;System;
@@ -1174,13 +1223,13 @@ Keywords=wipe;luks;duress;test;
 DESK
     chmod +x "$desktop_dir/duressd-test.desktop"
 
-    cat > "$desktop_dir/duressd-wipe.desktop" <<'DESK'
+    cat > "$desktop_dir/duressd-wipe.desktop" <<DESK
 [Desktop Entry]
 Version=1.0
 Type=Application
 Name=Duress — REAL Wipe
 Comment=DESTRUCTIVE: permanently destroys all LUKS volumes and powers off
-Exec=x-terminal-emulator -e sh -c 'duressd trigger; read -rp "Press Enter to close" _'
+Exec=$term -e sh -c 'duressd trigger; read -rp "Press Enter to close" _'
 Icon=security-low
 Terminal=false
 Categories=Security;System;
@@ -1188,7 +1237,7 @@ Keywords=wipe;luks;duress;destroy;
 DESK
     chmod +x "$desktop_dir/duressd-wipe.desktop"
 
-    good "Desktop shortcuts written to $desktop_dir/"
+    good "Desktop shortcuts written to $desktop_dir/ (terminal: $term)"
     info "  duressd-test.desktop  — green (non-destructive)"
     info "  duressd-wipe.desktop  — red   (destructive)"
 }
