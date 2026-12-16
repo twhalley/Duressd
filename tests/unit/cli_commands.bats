@@ -465,3 +465,15 @@ _real_daemon() {
     assert_fail
     [ ! -s "$SENT" ]
 }
+
+@test "configure: wipe options are asked in the order the phases run" {
+    ORDER="$DURESSD_TESTROOT/order"; : > "$ORDER"
+    PASS_Q=( "Strongpass123" "Strongpass123" ); _cfg_stubs
+    ask() {
+        case "$1" in "Phase "*) set -- $1; printf '%s ' "$2" >> "$ORDER"; printf n ;; *Choice*) printf 2 ;; *) printf 0 ;; esac
+    }
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=false\n'; return 0; }
+    run cmd_configure
+    assert_ok
+    [ "$(cat "$ORDER")" = "1.5 1.6 1.7 2 3 " ]
+}

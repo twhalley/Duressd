@@ -431,16 +431,10 @@ cmd_configure() {
     echo >&2
     info "Wipe options — choose how thorough the wipe should be:"
     info ""
-    info "  Phase 1 always runs: closes all dm-crypt mappings, then"
-    info "  wipefs + luksErase on every LUKS container found by lsblk."
+    info "  Phase 1 always runs: wipefs + luksErase on every LUKS container"
+    info "  found by lsblk, then closes all dm-crypt mappings."
     info "  (Cryptographically sufficient — data is irrecoverable.)"
     info ""
-
-    local overwrite_luks_header
-    overwrite_luks_header=$(yn_bool "$(ask \
-        "Phase 2 — overwrite LUKS header regions with 40 MiB of random data?  [y/N]: ")")
-    info "  Slower but overwrites raw header bytes for forensic plausible deniability."
-    echo >&2
 
     local wipe_boot_artifacts
     wipe_boot_artifacts=$(yn_bool "$(ask \
@@ -465,6 +459,12 @@ cmd_configure() {
     else
         info "  Leaves Secure Boot intact (safe default; your sbctl setup survives)."
     fi
+    echo >&2
+
+    local overwrite_luks_header
+    overwrite_luks_header=$(yn_bool "$(ask \
+        "Phase 2 — overwrite LUKS header regions with 40 MiB of random data?  [y/N]: ")")
+    info "  Slower but overwrites raw header bytes for forensic plausible deniability."
     echo >&2
 
     local wipe_full_device

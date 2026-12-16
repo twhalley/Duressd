@@ -321,7 +321,7 @@ phase2_overwrite_headers() {
 
     for dev in "${luks_devs[@]}"; do
         (( ++i ))   # pre-increment: never returns 1 (would abort under set -e)
-        prog $(( 40 + i * 10 / (total > 0 ? total : 1) )) \
+        prog $(( 51 + i / (total > 0 ? total : 1) )) \
             "Phase 2 [$i/$total] — 40 MiB random overwrite: $dev"
         drun "overwrite first 40 MiB with random data + blkdiscard: $dev"
         mutate rand_write "$dev" 0 10
@@ -862,7 +862,7 @@ wipe_real() {
     if [[ "${OVERWRITE_LUKS_HEADER:-false}" == true ]] \
     && [[ "${WIPE_FULL_DEVICE:-false}"      != true ]]; then
         dhead "Phase 2 — LUKS header-region overwrite"
-        prog 38 "Phase 2 — overwriting LUKS header regions"
+        prog 51 "Phase 2 — overwriting LUKS header regions"
         phase2_overwrite_headers "${luks_devs[@]}"
     elif (( DRYRUN )); then
         plan_head "Phase 2 — LUKS header-region overwrite"
