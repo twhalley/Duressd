@@ -321,7 +321,7 @@ phase2_overwrite_headers() {
 
     for dev in "${luks_devs[@]}"; do
         (( ++i ))   # pre-increment: never returns 1 (would abort under set -e)
-        prog $(( 40 + i * 10 / (total > 0 ? total : 1) )) \
+        prog $(( 51 + i / (total > 0 ? total : 1) )) \
             "Phase 2 [$i/$total] — 40 MiB random overwrite: $dev"
         drun "overwrite first 40 MiB with random data + blkdiscard: $dev"
         mutate rand_write "$dev" 0 10
@@ -862,7 +862,7 @@ wipe_real() {
     if [[ "${OVERWRITE_LUKS_HEADER:-false}" == true ]] \
     && [[ "${WIPE_FULL_DEVICE:-false}"      != true ]]; then
         dhead "Phase 2 — LUKS header-region overwrite"
-        prog 38 "Phase 2 — overwriting LUKS header regions"
+        prog 51 "Phase 2 — overwriting LUKS header regions"
         phase2_overwrite_headers "${luks_devs[@]}"
     elif (( DRYRUN )); then
         plan_head "Phase 2 — LUKS header-region overwrite"
@@ -1048,6 +1048,8 @@ cmd_configure() {
     local verify_dev=""
     if [[ "$password_type" == luks ]]; then
         prog 10 "Scanning block devices to locate your LUKS container"
+        [[ -n "$(discover_luks_devices)" ]] \
+            || die "No LUKS container on this system — only a custom passphrase can be used"
         verify_dev=$(scan_luks_for_passphrase "$luks_pass") \
             || die "Passphrase did not match any LUKS container on this system"
         prog 35 "Passphrase verified — using $verify_dev for future auth"
@@ -1335,7 +1337,12 @@ run_dryrun() {
 # reading a command from stdin or executing anything.
 dispatch() {
     IFS= read -r -t 30 line || die "Read timeout"
-    IFS=$'\t' read -ra parts <<< "$line"
+    # Split on EVERY tab. `IFS=$'\t' read -ra` must not be used here: tab is IFS
+    # whitespace, so bash collapses empty fields and shifts every later argument
+    # left. CONFIGURE always has one empty field (the passphrase for the type not
+    # chosen), so that broke both password types.
+    local -a parts=()
+    mapfile -t -d $'\t' parts < <(printf '%s\t' "$line")
     cmd="${parts[0]:-}"
     argv=("${parts[@]:1}")
 

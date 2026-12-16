@@ -71,3 +71,12 @@ b64() { printf '%s' "$1" | base64 -w0; }
     assert_fail
     assert_output_contains "did not match"
 }
+
+@test "cmd_configure (luks) on a host without LUKS says only custom can be used" {
+    export STUB_LSBLK_NAME=/dev/sda1 STUB_LUKS_DEVICES=""
+    argv=( "$(b64 x)" "$(b64 luks)" "" false false 0 )
+    run cmd_configure
+    assert_fail
+    assert_output_contains "only a custom passphrase"
+    [ ! -f "$DURESSD_CFGDIR/config" ]
+}

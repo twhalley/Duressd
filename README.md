@@ -21,8 +21,8 @@ duressd trigger          ← enter duress passphrase
          │
          ├─ Phase 1 (always)
          │    lsblk → find all LUKS devices (partitions, md RAID, LVM, loop…)
+         │    wipefs + luksErase + 16 MiB header overwrite on every device found
          │    close all dm-crypt mappings
-         │    wipefs + luksErase on every device found
          │
          ├─ Phase 1.5 (optional: wipe_boot_artifacts=true)
          │    scrub ESP + unencrypted /boot (Qubes, GRUB, systemd-boot)
@@ -32,7 +32,10 @@ duressd trigger          ← enter duress passphrase
          ├─ Phase 1.6 (optional: wipe_hardware_keys=true)
          │    tpm2_clear → evict TPM-sealed FDE keys
          │
-         ├─ Phase 2 (optional: overwrite_luks_header=true)
+         ├─ Phase 1.7 (optional: wipe_secureboot_keys=true)
+         │    clear Secure Boot keys (db/KEK/PK), best-effort
+         │
+         ├─ Phase 2 (optional: overwrite_luks_header=true; skipped if Phase 3 is on)
          │    openssl rand | dd  →  40 MiB over each LUKS header
          │    blkdiscard
          │
@@ -106,6 +109,38 @@ sudo ./install.sh uninstall   # auto-reverses the boot/PAM/SSH triggers first, t
 sudo ./install.sh status      # check all components are present and running
 ```
 
+### Uninstall
+
+From the cloned repo:
+
+```bash
+cd Duressd
+sudo ./install.sh uninstall
+```
+
+This does the following, in order:
+
+1. Removes the boot, login (PAM) and SSH triggers, if installed. This can rebuild the initramfs.
+2. Stops and disables `duressd.service` and removes its unit file.
+3. Removes `/usr/local/bin/duressd`, `/usr/local/lib/duressd`, the pacman hook and the shell aliases.
+4. Asks whether to remove `/etc/duressd` (configuration and stored passphrase hash). The default is to keep it.
+
+It does not remove desktop shortcuts. If you ran `duressd install-shortcuts`, delete them as your own user:
+
+```bash
+rm -f ~/Desktop/duressd-test.desktop ~/Desktop/duressd-wipe.desktop
+```
+
+To remove one trigger and keep duressd installed:
+
+```bash
+sudo duressd install-luks-trigger --uninstall    # boot
+sudo duressd install-login-trigger --uninstall   # login (PAM)
+sudo duressd install-ssh-trigger --uninstall     # SSH
+```
+
+To clear the configuration and keep duressd installed, run `sudo duressd unconfigure` (asks for the duress passphrase).
+
 ---
 
 ## Quick start
@@ -139,6 +174,10 @@ Run `duressd configure` and answer the prompts. Settings are stored in `/etc/dur
 |------|-------------|-------------|
 | `luks` | The duress passphrase **is** your LUKS passphrase. Verified with `cryptsetup --test-passphrase` against your encrypted volume. | Simplest — one key. |
 | `custom` | A separate passphrase hashed with **Argon2id** (stored as a LUKS2 keyslot in `/etc/duressd/passphrase.luks`). Zero extra dependencies — `cryptsetup` already does the KDF. | Recommended. Lets you give a different key under duress without revealing the main LUKS passphrase. |
+
+If the system has no LUKS container, `configure` skips this question and uses `custom`, the only type that can work there.
+
+> ⚠️ **Without LUKS, a trigger does not erase your data.** The wipe destroys LUKS volumes and the disks that hold them. With no LUKS container there are no target disks, so Phase 1, 2 and 3 have no data to wipe. The boot-artifact, TPM and Secure Boot options and the power-off still run.
 
 ### Wipe options
 
@@ -228,10 +267,12 @@ duressd verify
 Interactive wizard. Sets up the duress passphrase, wipe depth, and countdown. Safe to re-run — but on an **already-configured** system it first prompts for the **current** duress passphrase to authorize the change, so `configure` can't be used to silently re-key the oracle (that authorization is why re-keying goes through here or `change-passphrase`).
 
 ```
-Your LUKS passphrase: ••••••••
 Choice [1/2]: 2
 Duress passphrase: ••••••••
 Confirm duress passphrase: ••••••••
+Phase 1.5 — wipe boot artifacts? [y/N]: y
+Phase 1.6 — clear hardware keys? [y/N]: n
+Phase 1.7 — clear Secure Boot keys? [y/N]: n
 Phase 2 — overwrite LUKS header regions? [y/N]: n
 Phase 3 — overwrite full block device(s)? [y/N]: n
 Countdown before real wipe (0 = disabled): 5
@@ -592,16 +633,17 @@ Installed by `duressd install-shortcuts`. Double-click from any file manager or 
 
 ### Phase 1 — Cryptographic destruction (always)
 
-1. `dmsetup ls --target crypt` → list every active dm-crypt mapping
-2. For each: `findmnt` → `umount --lazy` → `dmsetup remove --force`
-   - `--force` bypasses "device still in use" that would occur after a lazy unmount
-3. `lsblk -lnpo NAME` + `cryptsetup isLuks` → discover every LUKS device
+1. `lsblk -lnpo NAME` + `cryptsetup isLuks` → discover every LUKS device
    - Covers all device types: `sda1`, `nvme0n1p2`, `/dev/md0`, `/dev/mapper/vg-home`, `/dev/loop0` …
-4. For each LUKS device:
+2. For each LUKS device:
    - `wipefs -a` — zeroes out filesystem and LUKS magic signatures
-   - `cryptsetup luksErase` — overwrites all keyslots (destroys the volume key)
+   - `cryptsetup luksErase` — overwrites all keyslots (destroys access to the volume key)
+   - 16 MiB of random data over the start of the device, where the LUKS header and keyslots sit
+3. Only then close the dm-crypt mappings (`umount --lazy`, `dmsetup remove --force`). The mapping holding the running root stays open until power-off.
 
-**After step 4 the data is cryptographically irrecoverable**, even if every raw sector on disk is forensically intact.
+The keys go first so that a failure while closing mappings cannot leave a header intact.
+
+**After step 2 the data is cryptographically irrecoverable**, even if every raw sector on disk is forensically intact.
 
 ### Phase 1.5 — Boot-artifact wipe (optional)
 
@@ -616,7 +658,13 @@ Cryptographic destruction removes the *data*; this phase removes the *bootable O
 
 `tpm2_clear` clears the TPM's storage hierarchy, rotating the SRK so any key sealed to the TPM (e.g. `systemd-cryptenroll --tpm2`, Clevis) can never be unsealed again — removing the auto-unlock path. Falls back to the firmware Physical Presence Interface if `tpm2-tools` is absent.
 
+### Phase 1.7 — Secure Boot key wipe (optional, off by default)
+
+Tries to clear the Secure Boot keys (db/KEK/PK). Best-effort: needs `efitools` or `sbctl`, and usually firmware Setup Mode. The machine will not Secure Boot until keys are enrolled again.
+
 ### Phase 2 — Header overwrite (optional)
+
+Skipped when Phase 3 is enabled.
 
 For each LUKS partition, writes 40 MiB of `openssl rand` output (AES-CTR via AES-NI, 5–10× faster than `/dev/urandom`) over the header region, then issues a `blkdiscard` TRIM command so the flash controller erases the cells.
 
@@ -823,6 +871,8 @@ Two clarifications:
 | ~~**UEFI variable wipe**~~ | ✅ Done | Implemented in Phase 1.5 — UEFI NVRAM boot entries cleared via `efibootmgr`. |
 | ~~**TPM key eviction**~~ | ✅ Done | Implemented in Phase 1.6 (`wipe_hardware_keys=true`) — `tpm2_clear` evicts TPM-sealed FDE keys. |
 | **RAM scrub** | Hard | Write random patterns to all accessible RAM before poweroff. Mitigates cold-boot attacks. Requires a custom kernel module or early-exit userspace loop before the MMU shuts down. |
+| **Dynamic Phase 2 size** | Easy | Replace the fixed 40 MiB with each container's real header size, read from its data offset (`cryptsetup luksDump`). Typically 2 MiB for LUKS1 and 16 MiB for LUKS2, but a LUKS2 container with enlarged keyslots can exceed 40 MiB. Must be read *before* Phase 1 erases the header, with a fixed fallback if it cannot be read. |
+| **Fast RAID destruction** | Medium | Replace the full-device overwrite for RAID in Phase 3 with a short random overwrite of each RAID member, followed by a complete teardown of the array (stop it, wipe every member's superblock). Size it per member from the member's data offset (`mdadm --examine`) plus its share of the LUKS header, with 40 MiB as the fallback. Must be read *before* the array is stopped, and must cover superblocks stored at the *end* of a member (metadata 0.90 / 1.0). |
 | **Multi-pass overwrite** | Easy | Option to run DoD 5220.22-M (3-pass) or Gutmann (35-pass) instead of single-pass random. Mainly useful for rotational HDDs. |
 | **NVMe Sanitize** | Easy | Issue `nvme sanitize` (crypto-erase or block-erase mode) to NVMe drives in addition to software wipe. Faster and more thorough than overwriting sectors. |
 
