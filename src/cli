@@ -210,6 +210,14 @@ require_configured() {
     return 1
 }
 
+# False only when the daemon positively reports zero LUKS containers. If the scan
+# itself fails we do not know, so nothing is ruled out (the daemon re-checks).
+host_has_luks() {
+    local scan
+    scan=$(send_cmd "$CYN" SCAN_LUKS 2>/dev/null || true)
+    [[ " $scan " != *" count=0 "* ]]
+}
+
 read_pass() {
     local prompt="$1"
     local pass
@@ -364,11 +372,18 @@ cmd_configure() {
         echo >&2
     fi
 
-    info "Password type for the duress trigger:"
-    info "  1) An existing LUKS passphrase  (the daemon finds which disk it unlocks)"
-    info "  2) Separate custom duress passphrase  (Argon2id — recommended)"
     local choice
-    choice=$(ask "Choice [1/2]: ")
+    if host_has_luks; then
+        info "Password type for the duress trigger:"
+        info "  1) An existing LUKS passphrase  (the daemon finds which disk it unlocks)"
+        info "  2) Separate custom duress passphrase  (Argon2id — recommended)"
+        choice=$(ask "Choice [1/2]: ")
+    else
+        choice=2
+        warn "No LUKS container found on this system — only a custom passphrase can be used."
+        warn "The wipe destroys LUKS volumes and the disks that hold them. With none here,"
+        warn "a real trigger will NOT erase the data on this machine, even with Phase 3 on."
+    fi
 
     local password_type="" luks_pass="" duress_pass=""
     case "$choice" in
@@ -528,13 +543,22 @@ cmd_test() {
     # on a throwaway 10 MiB file. This is purely to feel the flow before you
     # commit to `duressd configure`.
     warn "Not configured yet — no stored passphrase to verify against."
-    info "You can still run a one-off test.  Choose how to authenticate it:"
-    info "  1) An existing LUKS passphrase  (verified against your real disks, read-only)"
-    info "  2) A custom one-off passphrase  (throwaway Argon2id oracle)"
-    info "  (anything else cancels)"
-    echo >&2
     local choice
-    choice=$(ask "Choice [1/2]: ")
+    if host_has_luks; then
+        info "You can still run a one-off test.  Choose how to authenticate it:"
+        info "  1) An existing LUKS passphrase  (verified against your real disks, read-only)"
+        info "  2) A custom one-off passphrase  (throwaway Argon2id oracle)"
+        info "  (anything else cancels)"
+        echo >&2
+        choice=$(ask "Choice [1/2]: ")
+    else
+        info "No LUKS container found on this system — a one-off test uses a custom passphrase."
+        info "  2) A custom one-off passphrase  (throwaway Argon2id oracle)"
+        info "  (anything else cancels)"
+        echo >&2
+        choice=$(ask "Choice [2]: ")
+        [[ "$choice" == 1 ]] && choice=""
+    fi
     case "$choice" in
         1)
             # LUKS: the daemon scans your disks for one this passphrase unlocks,

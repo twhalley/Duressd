@@ -106,6 +106,38 @@ sudo ./install.sh uninstall   # auto-reverses the boot/PAM/SSH triggers first, t
 sudo ./install.sh status      # check all components are present and running
 ```
 
+### Uninstall
+
+From the cloned repo:
+
+```bash
+cd Duressd
+sudo ./install.sh uninstall
+```
+
+This does the following, in order:
+
+1. Removes the boot, login (PAM) and SSH triggers, if installed. This can rebuild the initramfs.
+2. Stops and disables `duressd.service` and removes its unit file.
+3. Removes `/usr/local/bin/duressd`, `/usr/local/lib/duressd`, the pacman hook and the shell aliases.
+4. Asks whether to remove `/etc/duressd` (configuration and stored passphrase hash). The default is to keep it.
+
+It does not remove desktop shortcuts. If you ran `duressd install-shortcuts`, delete them as your own user:
+
+```bash
+rm -f ~/Desktop/duressd-test.desktop ~/Desktop/duressd-wipe.desktop
+```
+
+To remove one trigger and keep duressd installed:
+
+```bash
+sudo duressd install-luks-trigger --uninstall    # boot
+sudo duressd install-login-trigger --uninstall   # login (PAM)
+sudo duressd install-ssh-trigger --uninstall     # SSH
+```
+
+To clear the configuration and keep duressd installed, run `sudo duressd unconfigure` (asks for the duress passphrase).
+
 ---
 
 ## Quick start
@@ -139,6 +171,10 @@ Run `duressd configure` and answer the prompts. Settings are stored in `/etc/dur
 |------|-------------|-------------|
 | `luks` | The duress passphrase **is** your LUKS passphrase. Verified with `cryptsetup --test-passphrase` against your encrypted volume. | Simplest — one key. |
 | `custom` | A separate passphrase hashed with **Argon2id** (stored as a LUKS2 keyslot in `/etc/duressd/passphrase.luks`). Zero extra dependencies — `cryptsetup` already does the KDF. | Recommended. Lets you give a different key under duress without revealing the main LUKS passphrase. |
+
+If the system has no LUKS container, `configure` skips this question and uses `custom`, the only type that can work there.
+
+> ⚠️ **Without LUKS, a trigger does not erase your data.** The wipe destroys LUKS volumes and the disks that hold them. With no LUKS container there are no target disks, so Phase 1, 2 and 3 have no data to wipe. The boot-artifact, TPM and Secure Boot options and the power-off still run.
 
 ### Wipe options
 
@@ -228,7 +264,6 @@ duressd verify
 Interactive wizard. Sets up the duress passphrase, wipe depth, and countdown. Safe to re-run — but on an **already-configured** system it first prompts for the **current** duress passphrase to authorize the change, so `configure` can't be used to silently re-key the oracle (that authorization is why re-keying goes through here or `change-passphrase`).
 
 ```
-Your LUKS passphrase: ••••••••
 Choice [1/2]: 2
 Duress passphrase: ••••••••
 Confirm duress passphrase: ••••••••
@@ -823,6 +858,7 @@ Two clarifications:
 | ~~**UEFI variable wipe**~~ | ✅ Done | Implemented in Phase 1.5 — UEFI NVRAM boot entries cleared via `efibootmgr`. |
 | ~~**TPM key eviction**~~ | ✅ Done | Implemented in Phase 1.6 (`wipe_hardware_keys=true`) — `tpm2_clear` evicts TPM-sealed FDE keys. |
 | **RAM scrub** | Hard | Write random patterns to all accessible RAM before poweroff. Mitigates cold-boot attacks. Requires a custom kernel module or early-exit userspace loop before the MMU shuts down. |
+| **Fast RAID destruction** | Medium | Replace the full-device overwrite for RAID in Phase 3 with a random overwrite of 40 MiB on each RAID member, followed by a complete teardown of the array (stop it, wipe every member's superblock). Finishes in seconds rather than hours. Must cover superblocks stored at the *end* of a member (metadata 0.90 / 1.0), not only the start. |
 | **Multi-pass overwrite** | Easy | Option to run DoD 5220.22-M (3-pass) or Gutmann (35-pass) instead of single-pass random. Mainly useful for rotational HDDs. |
 | **NVMe Sanitize** | Easy | Issue `nvme sanitize` (crypto-erase or block-erase mode) to NVMe drives in addition to software wipe. Faster and more thorough than overwriting sectors. |
 

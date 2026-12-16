@@ -376,3 +376,92 @@ _cfg_stubs() {
     run usage
     assert_output_contains "Which commands need sudo"
 }
+
+# ── configure end to end: CLI → wire format → real handler dispatch ───────────
+# Regression: the handler split the wire line with `IFS=<tab> read`, which drops
+# EMPTY fields. CONFIGURE always has one (the passphrase for the type not chosen),
+# so every later argument shifted and BOTH password types failed. Tests that set
+# argv directly, or stub send_cmd, cannot see this.
+_real_daemon() {
+    socat() {
+        bash -c 'DURESSD_LIB_ONLY=1 source "$REPO_ROOT/src/handler"; _is_block() { return 0; }; dispatch'
+    }
+}
+
+@test "configure e2e custom: the daemon stores exactly the options chosen" {
+    export STUB_LSBLK_NAME=/dev/fake1 STUB_LUKS_DEVICES=/dev/fake1
+    PASS_Q=( "Strongpass123" "Strongpass123" ); _cfg_stubs; _real_daemon
+    ask() { case "$1" in *Choice*) printf 2 ;; *Countdown*) printf 7 ;; *"Phase 1.5"*) printf y ;; *) printf n ;; esac; }
+    run cmd_configure
+    assert_ok
+    run cat "$DURESSD_CFGDIR/config"
+    assert_output_contains "PASSWORD_TYPE=custom"
+    assert_output_contains "OVERWRITE_LUKS_HEADER=false"
+    assert_output_contains "WIPE_FULL_DEVICE=false"
+    assert_output_contains "WIPE_BOOT_ARTIFACTS=true"
+    assert_output_contains "WIPE_HARDWARE_KEYS=false"
+    assert_output_contains "WIPE_SECUREBOOT_KEYS=false"
+    assert_output_contains "WIPE_COUNTDOWN=7"
+}
+
+@test "configure e2e luks: the daemon stores exactly the options chosen" {
+    export STUB_LSBLK_NAME=/dev/fake1 STUB_LUKS_DEVICES=/dev/fake1 STUB_VERIFY_OK_DEVICES=/dev/fake1
+    PASS_Q=( "my-luks-pass" ); _cfg_stubs; _real_daemon
+    ask() { case "$1" in *Choice*) printf 1 ;; *Countdown*) printf 7 ;; *"Phase 1.5"*) printf y ;; *) printf n ;; esac; }
+    run cmd_configure
+    assert_ok
+    run cat "$DURESSD_CFGDIR/config"
+    assert_output_contains "PASSWORD_TYPE=luks"
+    assert_output_contains "VERIFY_DEVICE=/dev/fake1"
+    assert_output_contains "WIPE_FULL_DEVICE=false"
+    assert_output_contains "WIPE_BOOT_ARTIFACTS=true"
+    assert_output_contains "WIPE_COUNTDOWN=7"
+}
+
+@test "configure e2e reconfigure: the current passphrase arrives intact" {
+    export STUB_LSBLK_NAME=/dev/fake1 STUB_LUKS_DEVICES=/dev/fake1
+    PASS_Q=( "Strongpass123" "Strongpass123" ); _cfg_stubs; _real_daemon
+    run cmd_configure
+    assert_ok
+    touch "$DURESSD_CFGDIR/passphrase.luks"      # the stubbed dd cannot create it
+    PASS_Q=( "Strongpass123" "Otherpass456" "Otherpass456" ); printf 0 > "$PI"
+    run cmd_configure
+    assert_ok
+    assert_output_contains "Already configured"
+}
+
+# ── no LUKS on the host: custom is the only type offered ──────────────────────
+@test "configure (no LUKS on host): skips the type question, uses custom, warns" {
+    export STUB_LSBLK_NAME=/dev/fake1 STUB_LUKS_DEVICES=""
+    PASS_Q=( "Strongpass123" "Strongpass123" ); _cfg_stubs; _real_daemon
+    ask() { case "$1" in *Choice*) printf 'ASKED' > "$DURESSD_TESTROOT/asked"; printf 1 ;; *Countdown*) printf 0 ;; *) printf n ;; esac; }
+    run cmd_configure
+    assert_ok
+    assert_output_contains "only a custom passphrase can be used"
+    assert_output_contains "will NOT erase the data"
+    [ ! -e "$DURESSD_TESTROOT/asked" ]
+    run cat "$DURESSD_CFGDIR/config"
+    assert_output_contains "PASSWORD_TYPE=custom"
+}
+
+@test "configure (LUKS scan fails): both types are still offered" {
+    send_cmd() { return 1; }
+    run host_has_luks
+    assert_ok
+}
+
+@test "test (no LUKS on host): does not accept the LUKS option" {
+    SENT="$DURESSD_TESTROOT/sent"; : > "$SENT"
+    ask() { printf 1; }
+    read_pass() { printf x; }
+    send_cmd() {
+        case "$2" in
+            STATUS) printf 'configured=false\n' ;;
+            SCAN_LUKS) printf 'count=0 devices=none\n' ;;
+            *) printf '%s' "$2" > "$SENT" ;;
+        esac
+    }
+    run cmd_test
+    assert_fail
+    [ ! -s "$SENT" ]
+}
