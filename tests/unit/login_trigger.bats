@@ -108,3 +108,18 @@ teardown() { teardown_stubs; }
     assert_output_contains "nothing to remove"
     grep -q 'pam_unix.so' "$DURESSD_PAM_FILE"
 }
+
+@test "login --uninstall keeps the shipped script, so the trigger can be reinstalled" {
+    # Standard install.sh layout: source and installed script are the same file.
+    : > "$DURESSD_CFGDIR/passphrase.luks"
+    install -Dm755 "$REPO_ROOT/pam/pam-duress" "$DURESSD_LIBDIR/pam-duress"
+    export DURESSD_PAM_SRC="$DURESSD_LIBDIR"
+    cmd_install_login_trigger >/dev/null 2>&1
+    run cmd_install_login_trigger --uninstall
+    assert_ok
+    run grep -c pam_exec.so "$DURESSD_PAM_FILE"
+    assert_output_contains "0"
+    run cmd_install_login_trigger
+    assert_ok
+    grep -q pam_exec.so "$DURESSD_PAM_FILE"
+}

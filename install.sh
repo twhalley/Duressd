@@ -268,6 +268,12 @@ cmd_install() {
         step "Installing initramfs hook templates to $LIBDIR/initramfs/"
         install -Dm644 "${_dir}/initramfs/duress-install-hook" "$LIBDIR/initramfs/duress-install-hook"
         install -Dm755 "${_dir}/initramfs/duress-runtime-hook" "$LIBDIR/initramfs/duress-runtime-hook"
+        # These are only templates: an already-installed boot trigger keeps running
+        # the old hook until it is installed again and the initramfs rebuilt.
+        local _ic="${DURESSD_INITCPIO_HOOKS:-/etc/initcpio/hooks}/duress"
+        if [[ -f "$_ic" ]] && ! cmp -s "$_ic" "${_dir}/initramfs/duress-runtime-hook"; then
+            warn "The installed boot trigger is an older version. Update it with: sudo duressd install-luks-trigger"
+        fi
     fi
 
     if [[ -f "${_dir}/pam/pam-duress" ]]; then

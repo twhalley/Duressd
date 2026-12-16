@@ -320,6 +320,9 @@ cmd_status() {
     printf '  %-30s %s\n' "Configured:" \
         "$( [[ "${cfgd:-false}" == true ]] && echo "${GRN}yes${RST}" || echo "${RED}no${RST}" )" >&2
     printf '  %-30s %s\n' "Password type:"         "${pt:-none}" >&2
+    # Only LUKS-type auth has a verify device: the disk the passphrase is checked
+    # against. A bare "none" reads like a fault when the type is custom.
+    [[ "${pt:-none}" == custom ]] && vdev="not used (custom passphrase)"
     printf '  %-30s %s\n' "Verify device:"         "${vdev:-none}" >&2
     printf '  %-30s %s\n' "Overwrite LUKS header:" "${olh:-false}" >&2
     printf '  %-30s %s\n' "Wipe boot artifacts:"   "${wba:-false}" >&2
@@ -1102,8 +1105,15 @@ cmd_install_login_trigger() {
         else
             info "No duress hook line found in $pamfile — nothing to remove there"
         fi
-        rm -f "$script"
-        good "Removed PAM hook script $script"
+        # In the standard layout $script IS the copy install.sh shipped. Without its
+        # PAM line it is inert, and deleting it would make a later
+        # install-login-trigger fail until install.sh is run again.
+        if [[ "$src/pam-duress" -ef "$script" ]]; then
+            info "Kept the inactive hook script $script (needed to install the trigger again)"
+        else
+            rm -f "$script"
+            good "Removed PAM hook script $script"
+        fi
         warn "Verify normal login still works before logging out."
         return 0
     fi
@@ -1498,6 +1508,60 @@ cmd_service() {
 }
 
 # ── interactive menu ──────────────────────────────────────────────────────────
+# Run a duressd subcommand as its own process. A refusal (e.g. SSH password auth is
+# on) then returns to the menu instead of ending it, while the subcommand keeps its
+# own `set -e` — `cmd_x || true` would switch that off inside cmd_x, which edits
+# PAM and initramfs files.
+_run_sub() { "$0" "$@" || true; }
+
+_confirm() { [[ "$(yn_bool "$(ask "$1 [y/N]: ")")" == true ]]; }
+
+cmd_menu_triggers() {
+    while true; do
+        section "Triggers"
+        info "A trigger starts the REAL wipe when the duress passphrase (or SSH key) is used."
+        _armed_triggers
+        _warn_pam_dryrun
+        echo >&2
+        echo -e "  ${DIM}── Install ─────────────────────────────────${RST}" >&2
+        echo -e "  ${CYN}1${RST}  Boot unlock prompt  ${DIM}(Arch mkinitcpio with the 'encrypt' hook, not sd-encrypt)${RST}" >&2
+        echo -e "  ${CYN}2${RST}  Login (PAM)  ${DIM}(login screen, lock screen, sudo)${RST}" >&2
+        echo -e "  ${CYN}3${RST}  SSH remote key" >&2
+        echo -e "  ${DIM}── Remove ──────────────────────────────────${RST}" >&2
+        echo -e "  ${CYN}4${RST}  Boot unlock prompt" >&2
+        echo -e "  ${CYN}5${RST}  Login (PAM)" >&2
+        echo -e "  ${CYN}6${RST}  SSH remote key" >&2
+        echo -e "  ${DIM}────────────────────────────────────────────${RST}" >&2
+        echo -e "  ${DIM}q  Back${RST}" >&2
+        echo >&2
+        local choice depth
+        choice=$(ask "Choice: ")
+        case "$choice" in
+            1)
+                _confirm "Install the boot trigger? This rebuilds the initramfs." || continue
+                depth=$(ask "Wipe depth — header, traces or full [traces]: ")
+                _run_sub install-luks-trigger --depth "${depth:-traces}" ;;
+            2)
+                _confirm "Install the login trigger? It is live immediately." || continue
+                _run_sub install-login-trigger ;;
+            3)
+                _confirm "Install the SSH trigger? It adds a key to root's authorized_keys." || continue
+                _run_sub install-ssh-trigger ;;
+            4)
+                _confirm "Remove the boot trigger? This rebuilds the initramfs." || continue
+                _run_sub install-luks-trigger --uninstall ;;
+            5)
+                _confirm "Remove the login trigger?" || continue
+                _run_sub install-login-trigger --uninstall ;;
+            6)
+                _confirm "Remove the SSH trigger?" || continue
+                _run_sub install-ssh-trigger --uninstall ;;
+            q|Q) return 0 ;;
+            *) bad "Invalid choice." ;;
+        esac
+    done
+}
+
 cmd_menu() {
     banner_header
     while true; do
@@ -1522,6 +1586,8 @@ cmd_menu() {
         echo -e "  ${DIM}── Actions ──────────────────────────────────${RST}" >&2
         echo -e "  ${CYN}9${RST}  Verify passphrase" >&2
         echo -e "  ${CYN}0${RST}  Wipe unused space" >&2
+        echo -e "  ${DIM}── Triggers ─────────────────────────────────${RST}" >&2
+        echo -e "  ${CYN}i${RST}  Install / remove triggers  ${DIM}(boot, login, SSH)${RST}" >&2
         echo -e "  ${DIM}── Shortcuts ────────────────────────────────${RST}" >&2
         echo -e "  ${CYN}d${RST}  Install desktop shortcuts" >&2
         echo -e "  ${DIM}── Wipe ─────────────────────────────────────${RST}" >&2
@@ -1544,6 +1610,7 @@ cmd_menu() {
             8) cmd_passgen ;;
             9) cmd_verify ;;
             0) cmd_wipe_unused ;;
+            i|I) cmd_menu_triggers ;;
             d|D)
                 # The menu runs under sudo; the launchers belong on the desktop
                 # of the user who opened it, not root's.
