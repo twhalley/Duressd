@@ -96,26 +96,49 @@ When run this way `install.sh` detects that the `src/` tree is absent, downloads
 ### Manual install
 
 ```bash
-git clone https://github.com/twhalley/Duressd.git
-cd Duressd
-sudo ./install.sh install
+git clone https://github.com/twhalley/Duressd.git ~/Duressd
+cd ~/Duressd
+sudo bash install.sh install
+sudo duressd configure
+```
+
+Run `install.sh` from inside the cloned folder. The commands in this README assume the clone is at `~/Duressd`; if yours is elsewhere, find it with:
+
+```bash
+find ~ -type d -iname duressd -not -path '*/.*' 2>/dev/null
 ```
 
 `install.sh` copies binaries, installs the systemd unit, enables and starts the service, and installs shell aliases for bash, zsh, and fish.
 
 ```
-sudo ./install.sh install     # install everything
-sudo ./install.sh uninstall   # auto-reverses the boot/PAM/SSH triggers first, then removes everything (prompts before wiping config)
-sudo ./install.sh status      # check all components are present and running
+sudo bash install.sh install     # install everything
+sudo bash install.sh uninstall   # auto-reverses the boot/PAM/SSH triggers first, then removes everything (prompts before wiping config)
+sudo bash install.sh status      # check all components are present and running
 ```
+
+### Update
+
+```bash
+cd ~/Duressd
+git switch main && git pull
+sudo bash install.sh install
+```
+
+If you use the boot trigger, install it again afterwards, with the depth you chose (default `traces`). The boot image keeps the old version until you do:
+
+```bash
+sudo duressd install-luks-trigger --depth traces
+```
+
+The clone is only the source code. The configuration is stored separately in `/etc/duressd`.
 
 ### Uninstall
 
 From the cloned repo:
 
 ```bash
-cd Duressd
-sudo ./install.sh uninstall
+cd ~/Duressd
+sudo bash install.sh uninstall
 ```
 
 This does the following, in order:
@@ -197,7 +220,7 @@ Set a countdown (e.g. `5` seconds) to allow aborting a real wipe by pressing `Ct
 
 ## CLI Reference
 
-Run `duressd` with no arguments to open the interactive menu.
+Run `duressd` with no arguments to open the interactive menu. Option `i` installs or removes the boot, login and SSH triggers and shows which are installed.
 
 ---
 
@@ -222,13 +245,15 @@ Shows the daemon state and the active configuration.
 State:                         IDLE
 Configured:                    yes
 Password type:                 custom
-Verify device:                 /dev/sda2
+Verify device:                 not used (custom passphrase)
 Overwrite LUKS header:         false
 Wipe boot artifacts:           true
 Wipe hardware keys:            false
 Wipe full device(s):           false
 Countdown (s):                 5
 ```
+
+**Verify device** is the LUKS disk your passphrase is checked against. It is set by `duressd configure` when the password type is `luks`. With a custom passphrase there is none, because the passphrase is checked against `/etc/duressd/passphrase.luks` instead. It is a status field, not a command; to test your passphrase, run `duressd verify`.
 
 State values: `IDLE` · `WIPING` · `TESTING` · `PREP_WIPING` · `DONE`
 
@@ -547,7 +572,7 @@ If the log fires, that login path is wired correctly and the real trigger will w
 
 > **Fedora / RHEL (authselect) caveat.** Where `/etc/pam.d/system-auth` is an **authselect-managed symlink**, a manual edit can be silently reverted by the next `authselect apply-changes` (a routine update step) — disarming the trigger without warning. After install, confirm the `pam_exec` line survives an `authselect apply-changes`; if it doesn't, add the hook via an authselect **custom profile** instead of editing `system-auth` directly.
 
-**Remove it:** `duressd install-login-trigger --uninstall` (strips the `pam_exec` line wherever it sits, leaves `pam_unix` intact, removes the hook script; idempotent, keeps a `.duressd.bak`).
+**Remove it:** `duressd install-login-trigger --uninstall` (strips the `pam_exec` line wherever it sits, leaves `pam_unix` intact; the inactive hook script stays in `/usr/local/lib/duressd` so the trigger can be installed again; idempotent, keeps a `.duressd.bak`).
 
 > ⚠️ **Remote-wipe footgun — the guard exists for a reason.** The hook runs on **every** auth attempt, including **failed** ones, and sshd uses PAM. So if **SSH `PasswordAuthentication` is enabled**, an SSH login that submits the duress passphrase **fires the wipe even though the login fails** — anyone who can reach port 22 and guess/know the pin could **remote-wipe the machine**.
 >
@@ -756,6 +781,7 @@ LUKS2 supports up to 32 keyslots. The trick is to:
 4. **If it matches → it destroys the disk and powers off**, before the filesystem is ever mounted. Because nothing is mounted yet, there is no live-root to starve, so it can wipe thoroughly and cleanly:
    - `luksErase` the LUKS keyslots (**data cryptographically unrecoverable, instantly**) + overwrite the LUKS header,
    - destroy the partition table — **primary GPT at the front *and* the backup GPT at the tail** → unpartitioned, unbootable,
+   - delete every UEFI boot entry from the firmware,
    - then, per the configured **wipe depth** (below), scrub the OS traces,
    - `sync` and power off.
 5. If it doesn't match → the hook exits cleanly and `encrypt` proceeds as normal (fail-safe: any misconfiguration also falls through to normal unlock).
@@ -828,7 +854,7 @@ The real residual risk is different: the duress passphrase must remain **secret 
 - **Offline brute-force.** The boot-time oracle (`/duress-oracle.luks`) is baked into the initramfs (`/boot/initramfs-linux.img`), which lives on the **unencrypted, world-readable `/boot`**. An adversary with disk access can copy it and brute-force the duress passphrase **offline**. Argon2id makes each guess expensive but does not make a weak passphrase safe. **Treat the boot-hook duress passphrase like a real key: high-entropy (a long random phrase), not a short human PIN.** The ≥ 8-char floor is a footgun guard, *not* a security level for the boot hook. (The runtime-side oracle `/etc/duressd/passphrase.luks` is mode `0600` and only exposed to a *running* root, so it is not offline-readable the same way — the initramfs copy is the exposed one.)
 - **No deniability.** The hook and the oracle file are visible to anyone who inspects the initramfs. The boot trigger is a **wipe mechanism, not a hidden feature** — do not rely on an adversary *not knowing* a duress capability exists. If plausible deniability matters, the boot hook does not provide it. The runtime install is likewise overt (a `duressd` binary, a `duressd.service` unit, `/etc/duressd/`, shell aliases) — none of it is concealed.
 - **Root disk: the boot hook is the thorough eraser, not the runtime trigger.** A runtime trigger (`duressd trigger`, SSH/PAM) reliably **destroys the data** on the root disk (`luksErase`) and removes its partition table, but it **cannot fully scrub the root disk's own `/boot`** (kernels + the initramfs oracle) — a full same-disk overwrite while `/` is live starves I/O and hangs on slow/shared media. So on the **root disk**, a daemon/PAM/SSH trigger may leave `/boot` remnants (including the oracle) past the first 32 MiB; the **boot-hook trigger** (which runs before `/` is mounted) is the mechanism that removes all `/boot` traces. Prefer the boot hook as the primary root-disk trigger. (Non-root/removable disks are fully scrubbed by the runtime trigger.)
-- **UEFI NVRAM: cleared by the runtime path, not the boot hook.** NVRAM boot entries live in firmware, not on disk. The runtime boot-artifact phase deletes them (`efibootmgr`); the initramfs boot hook does **not**, so after a boot-hook wipe, dangling (possibly revealing) NVRAM entries can remain — most firmware prunes entries that point at a wiped ESP on the next boot.
+- **UEFI NVRAM: cleared by the boot hook, and by the runtime path when Phase 1.5 is on.** Boot entries live in firmware, not on disk. The boot hook always deletes them, at every depth, through the kernel's `efivarfs`; the runtime boot-artifact phase uses `efibootmgr`. Firmware can add its own generic entries back on the next start (setup menu, network boot, detected drives).
 - **`traces` depth leaves the encrypted region intact.** The default head+tail (`traces`) wipe removes every cleartext OS structure but leaves the encrypted middle as **keyless high-entropy data** — unreadable, but an examiner can still tell that *an encrypted volume of size X existed and was crypto-erased*. That is a deniability limit, not a confidentiality one; use **`--depth full`** to also erase that evidence.
 - **Flash media (SSD/USB) physical remnants.** Wear-leveling and over-provisioning mean a logical overwrite — even `full` depth — can't reach retired/spare NAND cells. This is why `luksErase` (the crypto-erase) is the *guarantee*: any surviving remnant is keyless ciphertext. For belt-and-suspenders on the OS-trace bytes, use firmware ATA Secure Erase / NVMe Format.
 
@@ -902,6 +928,14 @@ Two clarifications:
 ---
 
 ## Troubleshooting
+
+**`sudo: ./install.sh: command not found`**
+The terminal is not in the cloned folder, or `install.sh` has lost its executable permission. Change into the clone and run it through bash:
+```bash
+cd ~/Duressd
+sudo bash install.sh install
+```
+If `~/Duressd` does not exist, clone it first (see [Manual install](#manual-install)).
 
 **`no permission to reach the daemon socket`**
 The control socket is root-only. On a terminal the CLI re-runs itself under `sudo`; from a script or pipe, call it with `sudo duressd …` yourself.

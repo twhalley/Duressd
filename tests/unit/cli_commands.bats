@@ -477,3 +477,87 @@ _real_daemon() {
     assert_ok
     [ "$(cat "$ORDER")" = "1.5 1.6 1.7 2 3 " ]
 }
+
+# ── status: verify device ─────────────────────────────────────────────────────
+@test "status: custom type says the verify device is not used; luks type shows it" {
+    REPLY_WIRE='OK\tstate=IDLE configured=true password_type=custom verify_device=none\n'
+    run cmd_status
+    assert_output_contains "not used (custom passphrase)"
+    REPLY_WIRE='OK\tstate=IDLE configured=true password_type=luks verify_device=/dev/sda2\n'
+    run cmd_status
+    assert_output_contains "/dev/sda2"
+    refute_output_contains "not used"
+}
+
+# ── menu: triggers ────────────────────────────────────────────────────────────
+# Runs the REAL menu as its own process with typed input, against a fake root.
+_menu_env() {
+    export DURESSD_PAM_FILE="$DURESSD_TESTROOT/pam" DURESSD_PAM_SRC="$REPO_ROOT/pam" \
+           DURESSD_LIBDIR="$DURESSD_TESTROOT/lib" DURESSD_SSHD_PASSWORD_AUTH=no \
+           DURESSD_SSH_AUTHKEYS="$DURESSD_TESTROOT/authkeys" HOME="$DURESSD_TESTROOT/home" \
+           DURESSD_INITRAMFS_SRC="$REPO_ROOT/initramfs" \
+           DURESSD_MKINITCPIO_CONF="$DURESSD_TESTROOT/mkinitcpio.conf" \
+           DURESSD_INITCPIO_INSTALL="$DURESSD_TESTROOT/ic/install" \
+           DURESSD_INITCPIO_HOOKS="$DURESSD_TESTROOT/ic/hooks"
+    unset DURESSD_LIB_ONLY
+    printf 'auth required pam_unix.so\n' > "$DURESSD_PAM_FILE"
+    printf 'HOOKS=(base udev block encrypt filesystems)\n' > "$DURESSD_MKINITCPIO_CONF"
+    : > "$DURESSD_CFGDIR/passphrase.luks"
+}
+_menu() { printf '%b' "$1" | bash "$REPO_ROOT/src/cli" 2>&1; }
+
+@test "menu: installs then removes the login trigger" {
+    _menu_env
+    run _menu 'i\n2\ny\nq\nq\n'
+    assert_ok
+    grep -q pam_exec.so "$DURESSD_PAM_FILE"
+    run _menu 'i\n5\ny\nq\nq\n'
+    assert_ok
+    run grep -q pam_exec.so "$DURESSD_PAM_FILE"; assert_fail
+}
+
+@test "menu: installs the boot trigger at the chosen depth, then removes it" {
+    _menu_env
+    run _menu 'i\n1\ny\nheader\nq\nq\n'
+    assert_ok
+    grep -q 'duress encrypt' "$DURESSD_MKINITCPIO_CONF"
+    grep -q '^BOOT_WIPE_DEPTH=header' "$DURESSD_CFGDIR/config"
+    run _menu 'i\n4\ny\nq\nq\n'
+    assert_ok
+    run grep -q duress "$DURESSD_MKINITCPIO_CONF"; assert_fail
+}
+
+@test "menu: boot trigger depth defaults to traces" {
+    _menu_env
+    run _menu 'i\n1\ny\n\nq\nq\n'
+    assert_ok
+    grep -q '^BOOT_WIPE_DEPTH=traces' "$DURESSD_CFGDIR/config"
+}
+
+@test "menu: installs then removes the SSH trigger" {
+    _menu_env
+    run _menu 'i\n3\ny\nq\nq\n'
+    assert_ok
+    grep -q 'trigger-remote' "$DURESSD_SSH_AUTHKEYS"
+    run _menu 'i\n6\ny\nq\nq\n'
+    assert_ok
+    run grep -q 'trigger-remote' "$DURESSD_SSH_AUTHKEYS"; assert_fail
+}
+
+@test "menu: declining the confirmation installs nothing" {
+    _menu_env
+    run _menu 'i\n2\nn\n1\n\n3\n\nq\nq\n'
+    assert_ok
+    run grep -q pam_exec.so "$DURESSD_PAM_FILE"; assert_fail
+    run grep -q duress "$DURESSD_MKINITCPIO_CONF"; assert_fail
+    [ ! -e "$DURESSD_SSH_AUTHKEYS" ]
+}
+
+@test "menu: a refused trigger install returns to the menu" {
+    _menu_env
+    export DURESSD_SSHD_PASSWORD_AUTH=yes
+    run _menu 'i\n2\ny\nq\nq\n'
+    assert_ok                                   # reached the final q, not an abort
+    assert_output_contains "REFUSING"
+    run grep -q pam_exec.so "$DURESSD_PAM_FILE"; assert_fail
+}

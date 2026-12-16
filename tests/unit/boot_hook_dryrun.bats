@@ -22,8 +22,15 @@ EOF
     source "$REPO_ROOT/initramfs/duress-runtime-hook"
     CMDLINE="$(mktemp)"
     export DURESS_CMDLINE="$CMDLINE"
+    # A fake efivarfs: the real run must never reach the host's firmware.
+    export DURESS_EFIVARS="$(mktemp -d)"
+    G=8be4df61-93ca-11d2-aa0d-00e098032b8c
+    for v in Boot0000 Boot001A BootOrder BootNext BootCurrent BootOptionSupport Timeout PK db; do
+        : > "$DURESS_EFIVARS/$v-$G"
+    done
+    : > "$DURESS_EFIVARS/Boot0001-ec87d643-eba4-4bb5-a1e5-3f3e36b20da9"   # vendor GUID
 }
-teardown() { rm -rf "$SHIM"; rm -f "$CMDLOG" "$CMDLINE"; }
+teardown() { rm -rf "$SHIM" "$DURESS_EFIVARS"; rm -f "$CMDLOG" "$CMDLINE"; }
 
 # ── _duress_is_dryrun detection ──────────────────────────────────────────────
 @test "is_dryrun: bare 'duressd.dryrun' on the cmdline → yes" {
@@ -75,4 +82,26 @@ teardown() { rm -rf "$SHIM"; rm -f "$CMDLOG" "$CMDLINE"; }
     # the real path shows the generic error, never the green DRY RUN banner
     run grep -a 'DRY RUN' "$CMDLOG"
     assert_fail
+}
+
+@test "real run deletes the UEFI boot entries and no other EFI variable" {
+    run _duress_destroy /dev/sdX 0
+    assert_ok
+    run ls "$DURESS_EFIVARS"
+    for v in Boot0000 Boot001A BootOrder BootNext; do refute_output_contains "$v-$G"; done
+    for v in BootCurrent BootOptionSupport Timeout PK db; do assert_output_contains "$v-$G"; done
+    assert_output_contains "Boot0001-ec87d643"
+}
+
+@test "dry run keeps the UEFI boot entries" {
+    run _duress_destroy /dev/sdX 1
+    assert_output_contains "UEFI boot entry"
+    [ -e "$DURESS_EFIVARS/Boot0000-$G" ]
+    [ -e "$DURESS_EFIVARS/BootOrder-$G" ]
+}
+
+@test "real run on a BIOS system (no efivars) still completes" {
+    rm -rf "$DURESS_EFIVARS"
+    run _duress_destroy /dev/sdX 0
+    assert_ok
 }
