@@ -51,6 +51,35 @@ teardown() { teardown_stubs; }
     assert_output_contains "socket not found"
 }
 
+@test "send_cmd blames permissions, not the service, when the socket dir is root-only" {
+    [[ $EUID -ne 0 ]] || skip "root can always traverse the socket directory"
+    local d="$DURESSD_TESTROOT/locked"
+    mkdir "$d"; SOCKET="$d/control.sock"; chmod 000 "$d"
+    run send_cmd "" STATUS
+    chmod 700 "$d"
+    assert_fail
+    assert_output_contains "run this command with sudo"
+    [[ "$output" != *"socket not found"* ]]
+}
+
+@test "ensure_daemon_access fails fast off a terminal instead of prompting first" {
+    [[ $EUID -ne 0 ]] || skip "root can always traverse the socket directory"
+    local d="$DURESSD_TESTROOT/locked"
+    mkdir "$d"; SOCKET="$d/control.sock"; chmod 000 "$d"
+    run ensure_daemon_access configure </dev/null
+    chmod 700 "$d"
+    assert_fail
+    assert_output_contains "run this command with sudo"
+}
+
+@test "ensure_daemon_access lets daemon-free commands through unprivileged" {
+    local d="$DURESSD_TESTROOT/locked"
+    mkdir "$d"; SOCKET="$d/control.sock"; chmod 000 "$d"
+    run ensure_daemon_access passgen
+    chmod 700 "$d"
+    assert_ok
+}
+
 @test "send_cmd renders a PROGRESS/PLAN stream but still needs a terminal OK" {
     REPLY_WIRE='PROGRESS\t50\tworking\nPLAN\titem\twould wipe /dev/sda\nOK\tdone\n'
     run send_cmd "" TRIGGER_DRYRUN abc
@@ -67,6 +96,7 @@ teardown() { teardown_stubs; }
 
 # ── cmd_verify: success ONLY on a daemon OK ───────────────────────────────────
 @test "cmd_verify reports success only on a daemon OK" {
+    is_configured() { return 0; }          # gate passes; this test drives the VERIFY reply
     read_pass() { printf '%s' "goodpass"; }
     REPLY_WIRE='OK\tPassphrase verified\n'
     run cmd_verify
@@ -75,6 +105,7 @@ teardown() { teardown_stubs; }
 }
 
 @test "cmd_verify reports FAILURE on a daemon ERROR (wrong passphrase)" {
+    is_configured() { return 0; }          # gate passes; this test drives the VERIFY reply
     read_pass() { printf '%s' "wrongpass"; }
     REPLY_WIRE='ERROR\tPassphrase incorrect\n'
     run cmd_verify
@@ -83,6 +114,7 @@ teardown() { teardown_stubs; }
 }
 
 @test "cmd_verify reports FAILURE when the daemon never responds (regression)" {
+    is_configured() { return 0; }          # gate passes; this test drives the VERIFY reply
     read_pass() { printf '%s' "anypass"; }
     REPLY_WIRE=''
     run cmd_verify

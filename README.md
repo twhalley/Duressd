@@ -162,6 +162,19 @@ Run `duressd` with no arguments to open the interactive menu.
 
 ---
 
+### Which commands need sudo
+
+`duressd configure` prints this summary when it finishes, and `duressd --help` includes it.
+
+| Command | sudo? |
+|---|---|
+| `configure`, `change-passphrase`, `unconfigure`, `status`, `health`, `scan`, `verify`, `dry-run`, `test`, `wipe-unused`, `trigger`, `install-ssh-trigger`, `install-luks-trigger`, `install-login-trigger`, interactive menu | Yes (on a terminal they ask for sudo themselves) |
+| `trigger-remote` | Yes (does not ask; fails without root) |
+| `service start`/`stop`/`restart` | Yes |
+| `passgen`, `help`, `service status` | No |
+| `logs` | No, if your user can read the system journal (e.g. group `wheel`) |
+| `install-shortcuts` | No (with sudo they go to root's Desktop) |
+
 ### `duressd status`
 
 Shows the daemon state and the active configuration.
@@ -839,6 +852,9 @@ Two clarifications:
 ---
 
 ## Troubleshooting
+
+**`no permission to reach the daemon socket`**
+The control socket is root-only. On a terminal the CLI re-runs itself under `sudo`; from a script or pipe, call it with `sudo duressd …` yourself.
 
 **`daemon socket not found`**
 ```bash

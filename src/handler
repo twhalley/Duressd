@@ -121,6 +121,24 @@ verify_passphrase() {
     esac
 }
 
+# Scan in-scope block devices for a LUKS container the passphrase unlocks, and
+# echo its path (empty + rc1 if none). Read-only: --test-passphrase never opens
+# or modifies a device. Shared by configure (stores it as VERIFY_DEVICE) and the
+# one-off LUKS test.
+scan_luks_for_passphrase() {
+    local pass="$1" dev
+    while IFS= read -r dev; do
+        _is_block "$dev" || continue
+        _in_scope "$dev" || continue
+        cryptsetup isLuks "$dev" 2>/dev/null || continue
+        if printf '%s' "$pass" | \
+           cryptsetup open --test-passphrase --key-file=- "$dev" 2>/dev/null; then
+            printf '%s' "$dev"; return 0
+        fi
+    done < <(lsblk -lnpo NAME 2>/dev/null)
+    return 1
+}
+
 # ── Argon2id keyslot bootstrap ────────────────────────────────────────────────
 # 8 MiB covers the default LUKS2 header (4 MiB metadata + 4 MiB keyslots).
 # No usable data area — the file exists purely as a KDF oracle.
@@ -128,11 +146,14 @@ create_passphrase_luks() {
     local pass="$1"
     dd if=/dev/zero of="$PASSPHRASE_LUKS" bs=1M count=8 2>/dev/null
     chmod 0600 "$PASSPHRASE_LUKS"
+    # NB: the KDF benchmark flag is --iter-time (milliseconds); there is no
+    # --pbkdf-time option (cryptsetup rejects it with a usage error, which the
+    # 2>/dev/null here would otherwise hide). Target ~3 s of argon2id.
     printf '%s' "$pass" | cryptsetup luksFormat \
         --type luks2 --batch-mode \
         --pbkdf argon2id \
         --pbkdf-memory 131072 \
-        --pbkdf-time 3 \
+        --iter-time 3000 \
         --key-file=- \
         "$PASSPHRASE_LUKS" 2>/dev/null
 }
@@ -899,6 +920,43 @@ wipe_test() {
     prog 100 "TEST_COMPLETE"
 }
 
+# ── run_test_adhoc — one-off test for an UNCONFIGURED system ──────────────────
+# There is no stored oracle to verify against, so build a throwaway Argon2id
+# oracle from `build_pass`, then verify `confirm` against it: a mistyped
+# confirmation is rejected exactly as cryptsetup rejects a wrong duress
+# passphrase (so the wrong-password path is genuinely exercised, not faked).
+# Then run the standard scratch wipe. PASSPHRASE_LUKS/PASSWORD_TYPE are overridden
+# with `local` (dynamic scope) so create/verify operate on the temp oracle and
+# the real config is never created or touched. The oracle is erased + shredded
+# whether verification passes or fails.
+run_test_adhoc() {
+    local build_pass="$1" confirm="$2"
+    local PASSWORD_TYPE=custom PASSPHRASE_LUKS
+    PASSPHRASE_LUKS=$(mktemp /tmp/duressd-adhoc-XXXXXX)
+    prog 2 "Building one-off Argon2id oracle (~3 s)"
+    create_passphrase_luks "$build_pass"
+    prog 8 "Verifying passphrase against the one-off oracle"
+    if ! verify_custom "$confirm"; then
+        destroy_passphrase_luks
+        die "Passphrase incorrect — the confirmation did not match"
+    fi
+    destroy_passphrase_luks
+    wipe_test
+}
+
+# ── run_test_adhoc_luks — one-off LUKS test for an UNCONFIGURED system ────────
+# Verifies the supplied passphrase against the real LUKS disks exactly as a
+# configured LUKS trigger would (read-only --test-passphrase; nothing is opened,
+# modified or stored), then runs the standard scratch wipe.
+run_test_adhoc_luks() {
+    local pass="$1" dev
+    prog 2 "Scanning block devices for one your passphrase unlocks"
+    dev=$(scan_luks_for_passphrase "$pass") \
+        || die "Passphrase did not unlock any LUKS container on this system"
+    prog 8 "Passphrase verified against $dev"
+    wipe_test
+}
+
 # ── command handlers ──────────────────────────────────────────────────────────
 cmd_status() {
     local state configured=false
@@ -990,19 +1048,8 @@ cmd_configure() {
     local verify_dev=""
     if [[ "$password_type" == luks ]]; then
         prog 10 "Scanning block devices to locate your LUKS container"
-        while IFS= read -r dev; do
-            _is_block "$dev" || continue
-            _in_scope "$dev" || continue
-            if cryptsetup isLuks "$dev" 2>/dev/null; then
-                prog 20 "Trying passphrase against $dev"
-                if printf '%s' "$luks_pass" | \
-                   cryptsetup open --test-passphrase --key-file=- "$dev" 2>/dev/null; then
-                    verify_dev="$dev"
-                    break
-                fi
-            fi
-        done < <(lsblk -lnpo NAME 2>/dev/null)
-        [[ -n "$verify_dev" ]] || die "Passphrase did not match any LUKS container on this system"
+        verify_dev=$(scan_luks_for_passphrase "$luks_pass") \
+            || die "Passphrase did not match any LUKS container on this system"
         prog 35 "Passphrase verified — using $verify_dev for future auth"
     else
         prog 20 "Custom passphrase — no LUKS device scan needed"
@@ -1010,7 +1057,11 @@ cmd_configure() {
 
     if [[ "$password_type" == custom ]]; then
         prog 45 "Hashing custom passphrase with Argon2id (~3 s)"
-        create_passphrase_luks "$duress_pass"
+        # Fail loudly if the oracle does not build: writing CONFIGURED=true over a
+        # broken oracle would leave a config that rejects even the CORRECT
+        # passphrase — i.e. a duress trigger that refuses to fire.
+        create_passphrase_luks "$duress_pass" \
+            || die "Could not store the duress passphrase (cryptsetup error) — not configured"
     else
         destroy_passphrase_luks
     fi
@@ -1221,8 +1272,8 @@ run_trigger() {
     local pass mode
     pass=$(printf '%s' "${argv[0]}" | base64 -d)
     mode="${argv[1]:-local}"        # 'remote' from trigger-remote; else interactive
-    prog 0 "Verifying passphrase"
     load_config || die "Not configured"
+    prog 0 "Verifying passphrase"
     verify_passphrase "$pass" || die "Passphrase incorrect"
     acquire_lock
 
@@ -1304,11 +1355,31 @@ case "$cmd" in
     TRIGGER_TEST)
         [[ "${#argv[@]}" -ge 1 ]] || die "Missing passphrase"
         pass=$(printf '%s' "${argv[0]}" | base64 -d)
-        prog 0 "Verifying passphrase"
-        load_config || die "Not configured"
-        verify_passphrase "$pass" || die "Passphrase incorrect"
-        acquire_lock
-        wipe_test
+        case "${argv[1]:-}" in
+            adhoc)
+                # One-off rehearsal on an UNCONFIGURED system: no stored oracle to
+                # verify against, so build a throwaway one from the supplied
+                # passphrase and prove the verify path against the confirmation.
+                [[ "${#argv[@]}" -ge 3 ]] || die "Missing confirmation passphrase"
+                local confirm; confirm=$(printf '%s' "${argv[2]}" | base64 -d)
+                acquire_lock
+                run_test_adhoc "$pass" "$confirm"
+                ;;
+            adhoc-luks)
+                # One-off LUKS rehearsal on an UNCONFIGURED system: verify the
+                # passphrase against the real disks (read-only), as a configured
+                # LUKS trigger would, then run the scratch wipe.
+                acquire_lock
+                run_test_adhoc_luks "$pass"
+                ;;
+            *)
+                load_config || die "Not configured"
+                prog 0 "Verifying passphrase"
+                verify_passphrase "$pass" || die "Passphrase incorrect"
+                acquire_lock
+                wipe_test
+                ;;
+        esac
         ok "Test complete — all phases passed"
         ;;
 
@@ -1337,8 +1408,8 @@ case "$cmd" in
     VERIFY)
         [[ "${#argv[@]}" -ge 1 ]] || die "Missing passphrase"
         pass=$(printf '%s' "${argv[0]}" | base64 -d)
-        prog 0 "Verifying passphrase"
         load_config || die "Not configured"
+        prog 0 "Verifying passphrase"
         verify_passphrase "$pass" || die "Passphrase incorrect"
         ok "Passphrase verified — authentication is working correctly"
         ;;

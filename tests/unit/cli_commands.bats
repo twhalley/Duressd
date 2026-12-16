@@ -60,7 +60,7 @@ _cfg_stubs() {
 }
 
 @test "configure custom: a mismatched confirmation re-prompts, then succeeds" {
-    PASS_Q=( "my-luks-pass" "typo-one" "typo-two" "Strongpass123" "Strongpass123" )
+    PASS_Q=( "typo-one" "typo-two" "Strongpass123" "Strongpass123" )
     _cfg_stubs
     CONFIGURE_ARGS="$DURESSD_TESTROOT/cfgargs"
     send_cmd() {
@@ -85,7 +85,7 @@ _cfg_stubs() {
 }
 
 @test "configure custom: gives up after 3 bad confirmations" {
-    PASS_Q=( "my-luks-pass" "a1" "b1" "a2" "b2" "a3" "b3" )
+    PASS_Q=( "a1" "b1" "a2" "b2" "a3" "b3" )
     _cfg_stubs
     send_cmd() { return 0; }
 
@@ -95,7 +95,7 @@ _cfg_stubs() {
 }
 
 @test "configure custom: a too-short pin is rejected and re-prompted" {
-    PASS_Q=( "my-luks-pass" "short" "short" "Strongpass123" "Strongpass123" )
+    PASS_Q=( "short" "short" "Strongpass123" "Strongpass123" )
     _cfg_stubs
     send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=false\n'; return 0; }
 
@@ -191,4 +191,188 @@ _cfg_stubs() {
     run cmd_configure
     assert_ok
     assert_output_contains "likely will NOT finish"
+}
+
+# ── configure: password-type comes first; LUKS passphrase only on the luks path ─
+# Regression for the reordered flow — the old code asked for the LUKS passphrase
+# unconditionally (and discarded it for custom type).
+@test "configure custom: NEVER prompts for the LUKS passphrase" {
+    PROMPTS="$DURESSD_TESTROOT/prompts"; : > "$PROMPTS"
+    PI="$DURESSD_TESTROOT/pi"; printf '0' > "$PI"
+    PASS_Q=( "Strongpass123" "Strongpass123" )
+    read_pass() { printf '%s\n' "$1" >> "$PROMPTS"; local i; i=$(<"$PI"); printf '%s' "${PASS_Q[$i]}"; printf '%s' "$(( i + 1 ))" > "$PI"; }
+    ask() { case "$1" in *Choice*) printf '2' ;; *Countdown*) printf '0' ;; *) printf 'n' ;; esac; }
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=false\n'; return 0; }
+    run cmd_configure
+    assert_ok
+    run cat "$PROMPTS"
+    refute_output_contains "LUKS passphrase"      # custom never asks for it
+    assert_output_contains "duress passphrase"
+}
+
+@test "configure luks: prompts for the LUKS passphrase and forwards it as argv[0]" {
+    PROMPTS="$DURESSD_TESTROOT/prompts"; : > "$PROMPTS"
+    PI="$DURESSD_TESTROOT/pi"; printf '0' > "$PI"
+    PASS_Q=( "my-real-luks-pass" )
+    read_pass() { printf '%s\n' "$1" >> "$PROMPTS"; local i; i=$(<"$PI"); printf '%s' "${PASS_Q[$i]}"; printf '%s' "$(( i + 1 ))" > "$PI"; }
+    ask() { case "$1" in *Choice*) printf '1' ;; *Countdown*) printf '0' ;; *) printf 'n' ;; esac; }
+    CONFIGURE_ARGS="$DURESSD_TESTROOT/cfgargs"
+    send_cmd() {
+        shift; local c="$1"; shift
+        case "$c" in STATUS) printf 'configured=false\n' ;; CONFIGURE) printf '%s\n' "$*" > "$CONFIGURE_ARGS" ;; esac
+        return 0
+    }
+    run cmd_configure
+    assert_ok
+    run cat "$PROMPTS"
+    assert_output_contains "LUKS passphrase"
+    local want; want=$(printf '%s' "my-real-luks-pass" | base64 -w0)
+    run cat "$CONFIGURE_ARGS"
+    assert_output_contains "$want"               # the LUKS passphrase IS sent on the luks path
+}
+
+# ── health: a missing-tool failure shows pacman + apt install commands ─────────
+@test "health tool hint maps missing tools to Arch + Debian packages" {
+    run _tool_pkg_hint "cryptsetup dmsetup wipefs lsblk"
+    assert_ok
+    assert_output_contains "pacman -S"
+    assert_output_contains "device-mapper"        # dmsetup -> device-mapper (Arch)
+    assert_output_contains "util-linux"           # wipefs/lsblk -> util-linux (deduped)
+    assert_output_contains "apt install"
+    assert_output_contains "dmsetup"              # dmsetup -> dmsetup (Debian)
+}
+
+# ── configure: on a RECONFIGURE, the current passphrase is asked FIRST ─────────
+# so a typo there never discards a full set of freshly entered new settings.
+@test "configure reconfigure: current passphrase is asked before any new settings" {
+    PROMPTS="$DURESSD_TESTROOT/prompts"; : > "$PROMPTS"
+    PI="$DURESSD_TESTROOT/pi"; printf '0' > "$PI"
+    PASS_Q=( "my-current-pass" "Brandnewpass9" "Brandnewpass9" )   # current, then new+confirm
+    read_pass() { printf '%s\n' "$1" >> "$PROMPTS"; local i; i=$(<"$PI"); printf '%s' "${PASS_Q[$i]}"; printf '%s' "$(( i + 1 ))" > "$PI"; }
+    ask() { case "$1" in *Choice*) printf '2' ;; *Countdown*) printf '0' ;; *) printf 'n' ;; esac; }
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=true\n'; return 0; }
+    run cmd_configure
+    assert_ok
+    run cat "$PROMPTS"
+    assert_output_contains "Current duress passphrase"
+    [[ "${lines[0]}" == *"Current duress passphrase"* ]]   # it is the very FIRST prompt
+}
+
+# ── test: route on configured state, and never prompt-then-fail ───────────────
+# Configured → verify the REAL passphrase then run the scratch wipe (no "adhoc").
+# Unconfigured → offer a one-off custom-passphrase rehearsal (adhoc, confirmed).
+@test "test (configured): sends TRIGGER_TEST with the passphrase and no adhoc flag" {
+    SENT="$DURESSD_TESTROOT/sent"; : > "$SENT"
+    PI="$DURESSD_TESTROOT/pi"; printf '0' > "$PI"
+    PASS_Q=( "my-duress-pass" )
+    read_pass() { local i; i=$(<"$PI"); printf '%s' "${PASS_Q[$i]}"; printf '%s' "$(( i + 1 ))" > "$PI"; }
+    send_cmd() {
+        shift; local c="$1"; shift
+        [[ "$c" == STATUS ]] && { printf 'configured=true\n'; return 0; }
+        printf '%s\t%s\n' "$c" "$*" > "$SENT"; return 0
+    }
+    run cmd_test
+    assert_ok
+    run cat "$SENT"
+    assert_output_contains "TRIGGER_TEST"
+    refute_output_contains "adhoc"
+}
+
+@test "test (unconfigured, custom choice): sends a confirmed one-off oracle rehearsal (adhoc)" {
+    SENT="$DURESSD_TESTROOT/sent"; : > "$SENT"
+    PI="$DURESSD_TESTROOT/pi"; printf '0' > "$PI"
+    PASS_Q=( "oneoff-pass" "oneoff-pass" )           # set + confirm
+    read_pass() { local i; i=$(<"$PI"); printf '%s' "${PASS_Q[$i]}"; printf '%s' "$(( i + 1 ))" > "$PI"; }
+    ask() { printf '2'; }                            # choose the custom one-off path
+    send_cmd() {
+        shift; local c="$1"; shift
+        [[ "$c" == STATUS ]] && { printf 'configured=false\n'; return 0; }
+        printf '%s\t%s\n' "$c" "$*" > "$SENT"; return 0
+    }
+    run cmd_test
+    assert_ok
+    run cat "$SENT"
+    assert_output_contains "TRIGGER_TEST"
+    assert_output_contains "adhoc"
+    # both the one-off passphrase AND its confirmation were forwarded
+    local want; want=$(printf '%s' "oneoff-pass" | base64 -w0)
+    assert_output_contains "$want"
+}
+
+@test "test (unconfigured, LUKS choice): sends a LUKS one-off rehearsal (adhoc-luks)" {
+    SENT="$DURESSD_TESTROOT/sent"; : > "$SENT"
+    PI="$DURESSD_TESTROOT/pi"; printf '0' > "$PI"
+    PASS_Q=( "my-luks-key" )
+    read_pass() { local i; i=$(<"$PI"); printf '%s' "${PASS_Q[$i]}"; printf '%s' "$(( i + 1 ))" > "$PI"; }
+    ask() { printf '1'; }                            # choose the LUKS path
+    send_cmd() {
+        shift; local c="$1"; shift
+        [[ "$c" == STATUS ]] && { printf 'configured=false\n'; return 0; }
+        printf '%s\t%s\n' "$c" "$*" > "$SENT"; return 0
+    }
+    run cmd_test
+    assert_ok
+    run cat "$SENT"
+    assert_output_contains "TRIGGER_TEST"
+    assert_output_contains "adhoc-luks"
+    local want; want=$(printf '%s' "my-luks-key" | base64 -w0)
+    assert_output_contains "$want"
+}
+
+@test "test (unconfigured, declined): prompts nothing and sends no command" {
+    SENT="$DURESSD_TESTROOT/sent"; : > "$SENT"
+    read_pass() { printf 'SHOULD-NOT-BE-CALLED' > "$SENT"; printf 'x'; }
+    ask() { printf 'n'; }                            # decline the one-off test
+    send_cmd() {
+        shift; local c="$1"; shift
+        [[ "$c" == STATUS ]] && { printf 'configured=false\n'; return 0; }
+        printf '%s\t%s\n' "$c" "$*" >> "$SENT"; return 0
+    }
+    run cmd_test
+    assert_fail
+    run cat "$SENT"
+    refute_output_contains "TRIGGER_TEST"
+    refute_output_contains "SHOULD-NOT-BE-CALLED"
+}
+
+# ── dry-run / verify: refuse early when unconfigured, BEFORE asking for a pass ─
+@test "dry-run (unconfigured): refuses early without prompting for a passphrase" {
+    MARK="$DURESSD_TESTROOT/mark"; : > "$MARK"
+    read_pass() { printf 'PROMPTED' >> "$MARK"; printf 'x'; }
+    send_cmd() {
+        shift; local c="$1"; shift
+        [[ "$c" == STATUS ]] && { printf 'configured=false\n'; return 0; }
+        printf 'SENT-%s' "$c" >> "$MARK"; return 0
+    }
+    run cmd_dryrun
+    assert_fail
+    assert_output_contains "Not configured"
+    run cat "$MARK"
+    refute_output_contains "PROMPTED"               # never asked for a passphrase
+    refute_output_contains "SENT-TRIGGER_DRYRUN"    # never contacted the daemon to wipe
+}
+
+# ── configure / help: say which commands need sudo ────────────────────────────
+@test "configure: on success, states which commands need sudo" {
+    ask() { case "$1" in *Choice*) echo 2 ;; *) echo n ;; esac; }
+    read_pass() { echo "correct-horse-battery"; }
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=false\n'; return 0; }
+    run cmd_configure
+    assert_ok
+    assert_output_contains "Needs root (sudo)"
+    assert_output_contains "Which commands need sudo"
+}
+
+@test "configure: a daemon failure still fails and skips the sudo summary" {
+    ask() { case "$1" in *Choice*) echo 2 ;; *) echo n ;; esac; }
+    read_pass() { echo "correct-horse-battery"; }
+    send_cmd() { shift; [[ "$1" == STATUS ]] && { printf 'configured=false\n'; return 0; }; return 1; }
+    run cmd_configure
+    assert_fail
+    [[ "$output" != *"Which commands need sudo"* ]]
+}
+
+@test "help: states which commands need sudo" {
+    run usage
+    assert_output_contains "Which commands need sudo"
 }
