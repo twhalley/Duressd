@@ -94,6 +94,45 @@ render_plan() {
 }
 
 # ── low-level transport ───────────────────────────────────────────────────────
+# The control socket sits in a root-only directory (0700 root), so an
+# unprivileged caller cannot even stat it: `[[ -S $SOCKET ]]` fails exactly as
+# if the daemon were down. Tell the two cases apart so we never send a user off
+# to debug a service that is running fine.
+socket_hidden_by_perms() {
+    local dir
+    dir=$(dirname "$SOCKET")
+    [[ $EUID -ne 0 && -d "$dir" && ! -x "$dir" ]]
+}
+
+socket_unreachable_msg() {
+    if socket_hidden_by_perms; then
+        echo -e "${RED}Error:${RST} no permission to reach the daemon socket at $SOCKET" >&2
+        echo -e "${DIM}  The socket is root-only — run this command with sudo.${RST}" >&2
+    else
+        echo -e "${RED}Error:${RST} daemon socket not found at $SOCKET" >&2
+        echo -e "${DIM}  Is the service running?  systemctl status ${SERVICE}${RST}" >&2
+    fi
+}
+
+# ensure_daemon_access "$@" — preflight, run BEFORE any command prompts for
+# input, so a missing sudo is caught up front instead of after a full
+# `configure` questionnaire. On a terminal it re-runs the same command under
+# sudo; otherwise (pipes, cron, SSH automation) it fails fast with the reason.
+# trigger-remote is never auto-elevated: sudo would drop $DURESSD_PASS and a
+# password prompt has no place in a non-interactive trigger.
+ensure_daemon_access() {
+    case "${1:-}" in
+        passgen|logs|service|install-shortcuts|-h|--help|help) return 0 ;;
+    esac
+    socket_hidden_by_perms || return 0
+    if [[ "${1:-}" != trigger-remote && -t 0 && -t 2 ]] && command -v sudo >/dev/null 2>&1; then
+        echo -e "${DIM}  duressd needs root to reach its daemon — re-running with sudo…${RST}" >&2
+        exec sudo -- "$0" "$@"
+    fi
+    socket_unreachable_msg
+    exit 1
+}
+
 # send_cmd <color> <CMD> [args…]
 # Streams PROGRESS in-place; returns 0 on OK, 1 on ERROR.
 send_cmd() {
@@ -103,12 +142,16 @@ send_cmd() {
     for arg; do line+=$'\t'"$arg"; done
 
     if [[ ! -S "$SOCKET" ]]; then
-        echo -e "${RED}Error:${RST} daemon socket not found at $SOCKET" >&2
-        echo -e "${DIM}  Is the service running?  systemctl status ${SERVICE}${RST}" >&2
+        socket_unreachable_msg
         return 1
     fi
 
-    local rc=0
+    # Pessimistic by default: success is reported ONLY when the daemon sends an
+    # explicit OK. A command that returns neither OK nor ERROR — a crashed daemon,
+    # a socat timeout, a dropped connection, an empty/garbled response — MUST be
+    # treated as failure, not success. (Reporting "verified" when nothing was
+    # verified is exactly how a wrong passphrase could appear to pass.)
+    local rc=1 saw=""
     while IFS=$'\t' read -r type rest; do
         case "$type" in
             PROGRESS)
@@ -126,20 +169,46 @@ send_cmd() {
                 printf '\n' >&2
                 echo -e "${color}  ✔  ${RST}${rest}" >&2
                 echo "$rest"
+                rc=0; saw=1
                 ;;
             ERROR)
                 printf '\n' >&2
                 echo -e "${RED}  ✘  Error: ${rest}${RST}" >&2
-                rc=1
+                rc=1; saw=1
                 ;;
         esac
     done < <(printf '%s\n' "$line" | socat -t "$SOCAT_LINGER" - "UNIX-CONNECT:${SOCKET}" 2>/dev/null)
 
+    # Neither OK nor ERROR → the daemon never completed the command. Fail loudly
+    # rather than silently returning success.
+    [[ -z "$saw" ]] && echo -e "${RED}  ✘  No response from daemon (command: ${cmd})${RST}" >&2
     return $rc
 }
 
 b64()     { printf '%s' "$1" | base64 -w0; }
 yn_bool() { [[ "$1" =~ ^[Yy]$ ]] && echo true || echo false; }
+
+# True when the daemon reports a stored config. Lets a command fail early — with
+# an actionable message, BEFORE prompting for a passphrase — instead of taking a
+# passphrase and only then rejecting it with "Not configured". STATUS always
+# replies OK; its payload (stdout; human rendering on stderr is suppressed)
+# carries configured=true/false.
+is_configured() {
+    local st
+    st=$(send_cmd "$CYN" STATUS 2>/dev/null || true)
+    [[ "$st" == *"configured=true"* ]]
+}
+
+# Guard for the passphrase-gated commands: refuse early, clearly, when there is
+# nothing configured to authenticate against.
+require_configured() {
+    is_configured && return 0
+    echo >&2
+    echo -e "${RED}  ✘  Not configured yet — nothing to authenticate against.${RST}" >&2
+    info "Set up the duress trigger first:  duressd configure"
+    echo >&2
+    return 1
+}
 
 read_pass() {
     local prompt="$1"
@@ -184,13 +253,41 @@ _warn_pam_dryrun() {
     fi
 }
 
+# Which duress TRIGGERS are actually installed (filesystem checks — no daemon
+# needed). Paths are env-overridable for tests. Files under /root need root to
+# read, so a non-root status shows "unknown" rather than a false "not installed".
+_armed_triggers() {
+    local bootf="${DURESSD_INITCPIO_INSTALL:-/etc/initcpio/install}/duress"
+    local pamf="${DURESSD_PAM_FILE:-/etc/pam.d/system-auth}"
+    local sshf="${DURESSD_SSH_AUTHKEYS:-/root/.ssh/authorized_keys}"
+    local boot pam ssh
+    _tristate() {
+        case "$1" in
+            yes) printf '%s' "${GRN}armed${RST}" ;;
+            no)  printf '%s' "${DIM}not installed${RST}" ;;
+            *)   printf '%s' "${YLW}unknown (run as root)${RST}" ;;
+        esac
+    }
+    [[ -f "$bootf" ]] && boot=yes || boot=no
+    if   [[ -r "$pamf" ]]; then grep -qF 'pam-duress' "$pamf" 2>/dev/null && pam=yes || pam=no
+    elif [[ -e "$pamf" ]]; then pam=unknown; else pam=no; fi
+    if   [[ -r "$sshf" ]]; then grep -qF 'duressd trigger-remote' "$sshf" 2>/dev/null && ssh=yes || ssh=no
+    elif [[ -e "$sshf" ]]; then ssh=unknown; else ssh=no; fi
+
+    echo >&2
+    echo -e "  ${DIM}── Triggers installed ──────────────────────${RST}" >&2
+    printf '  %-30s %s\n' "Boot hook (initramfs):" "$(_tristate "$boot")" >&2
+    printf '  %-30s %s\n' "PAM login:"             "$(_tristate "$pam")"  >&2
+    printf '  %-30s %s\n' "SSH remote:"            "$(_tristate "$ssh")"  >&2
+}
+
 # ── status ────────────────────────────────────────────────────────────────────
 cmd_status() {
     section "Daemon status"
     local result
     result=$(send_cmd "$CYN" STATUS) || return 1
 
-    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wba="" whk="" wcd=""
+    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wba="" whk="" wsb="" wcd=""
     for pair in $result; do
         case "${pair%%=*}" in
             state)                 state="${pair#*=}" ;;
@@ -201,6 +298,7 @@ cmd_status() {
             wipe_full_device)      wfd="${pair#*=}" ;;
             wipe_boot_artifacts)   wba="${pair#*=}" ;;
             wipe_hardware_keys)    whk="${pair#*=}" ;;
+            wipe_secureboot_keys)  wsb="${pair#*=}" ;;
             wipe_countdown)        wcd="${pair#*=}" ;;
         esac
     done
@@ -218,51 +316,96 @@ cmd_status() {
     printf '  %-30s %s\n' "Overwrite LUKS header:" "${olh:-false}" >&2
     printf '  %-30s %s\n' "Wipe boot artifacts:"   "${wba:-false}" >&2
     printf '  %-30s %s\n' "Wipe hardware keys:"    "${whk:-false}" >&2
+    printf '  %-30s %s\n' "Wipe Secure Boot keys:" "${wsb:-false}" >&2
     printf '  %-30s %s\n' "Wipe full device(s):"   "${wfd:-false}" >&2
     printf '  %-30s %s\n' "Countdown (s):"         "${wcd:-0}" >&2
+    _armed_triggers
     echo >&2
     _warn_pam_dryrun
+}
+
+# Which commands need root. Shown by `configure` and `--help`; keep it in step
+# with the exempt list in ensure_daemon_access.
+privilege_guide() {
+    cat <<EOF
+${BLD}Which commands need sudo:${RST}
+  ${YLW}sudo${RST}      configure, change-passphrase, unconfigure, status, health, scan,
+            verify, dry-run, test, wipe-unused, trigger, install-ssh-trigger,
+            install-luks-trigger, install-login-trigger, interactive menu
+            ${DIM}(on a terminal these ask for sudo themselves)${RST}
+  ${YLW}sudo${RST}      trigger-remote  ${DIM}(does not ask; fails without root)${RST}
+  ${YLW}sudo${RST}      service start/stop/restart
+  ${GRN}no sudo${RST}   passgen, help, service status
+  ${GRN}no sudo${RST}   logs  ${DIM}(if your user can read the system journal, e.g. group wheel)${RST}
+  ${GRN}no sudo${RST}   install-shortcuts  ${DIM}(with sudo they go to root's Desktop)${RST}
+EOF
 }
 
 # ── configure ─────────────────────────────────────────────────────────────────
 cmd_configure() {
     section "Configure Duress Wipe"
+    info "Needs root (sudo): the daemon's socket and config are root-only."
     echo >&2
 
-    local luks_pass
-    luks_pass=$(read_pass "Your LUKS passphrase (used to locate the encrypted device): ")
+    # RE-AUTHORIZATION (asked FIRST): if a config already exists, reconfiguring
+    # re-keys the duress oracle, so the daemon requires the CURRENT passphrase.
+    # Collect it up-front — before any new settings — so a typo here never
+    # discards a full set of freshly entered answers. Detect via STATUS (stderr
+    # suppressed; the OK payload on stdout carries configured=true/false); the
+    # value rides along as the optional trailing CONFIGURE argument.
+    local cur_arg=() st
+    st=$(send_cmd "$CYN" STATUS 2>/dev/null || true)
+    if [[ "$st" == *"configured=true"* ]]; then
+        warn "Already configured — reconfiguring re-keys the duress oracle."
+        info "The CURRENT passphrase is required to authorize this change."
+        local cur_pass
+        cur_pass=$(read_pass "Current duress passphrase: ")
+        cur_arg=( "$(b64 "$cur_pass")" )
+        echo >&2
+    fi
 
-    echo >&2
     info "Password type for the duress trigger:"
-    info "  1) Same as LUKS passphrase  (simpler — one key to remember)"
+    info "  1) An existing LUKS passphrase  (the daemon finds which disk it unlocks)"
     info "  2) Separate custom duress passphrase  (Argon2id — recommended)"
     local choice
     choice=$(ask "Choice [1/2]: ")
 
-    local password_type="" duress_pass=""
+    local password_type="" luks_pass="" duress_pass=""
     case "$choice" in
         1)
             password_type=luks
+            echo >&2
+            # Only the LUKS path needs your disk passphrase: the daemon scans your
+            # LUKS devices to find which one it unlocks and stores that device for
+            # O(1) trigger-time verification. The custom path never asks for it.
+            luks_pass=$(read_pass "Your LUKS passphrase (the daemon finds which device it unlocks): ")
             good "Password type: LUKS passphrase"
             ;;
         2)
             password_type=custom
-            duress_pass=$(read_pass "Duress passphrase: ")
-            local confirm
-            confirm=$(read_pass "Confirm duress passphrase: ")
-            if [[ "$duress_pass" != "$confirm" ]]; then
-                bad "Passphrases do not match."; return 1
-            fi
+            echo >&2
             # Require a minimum-strength duress passphrase. A weak pin is dangerous:
             # with the PAM login trigger + SSH password auth it becomes remotely
             # typeable, so a short/guessable pin is a network-reachable self-destruct.
-            local minlen="${DURESSD_MIN_PASSPHRASE:-8}"
-            if (( ${#duress_pass} < minlen )) && [[ "${DURESSD_ALLOW_WEAK:-}" != 1 ]]; then
-                bad "Duress passphrase too short (${#duress_pass} chars; minimum ${minlen})."
-                warn "A weak duress pin is a remote-wipe risk — especially with the PAM login trigger."
-                info "Use a longer passphrase, or set DURESSD_ALLOW_WEAK=1 to override (not advised)."
-                return 1
-            fi
+            local minlen="${DURESSD_MIN_PASSPHRASE:-8}" attempts=0 confirm
+            # Re-prompt on a typo or a too-short pin rather than discarding every
+            # wipe-option answer collected below; give up after a few tries.
+            while true; do
+                duress_pass=$(read_pass "Duress passphrase: ")
+                confirm=$(read_pass "Confirm duress passphrase: ")
+                if [[ "$duress_pass" != "$confirm" ]]; then
+                    bad "Passphrases do not match — try again."
+                elif (( ${#duress_pass} < minlen )) && [[ "${DURESSD_ALLOW_WEAK:-}" != 1 ]]; then
+                    bad "Duress passphrase too short (${#duress_pass} chars; minimum ${minlen})."
+                    warn "A weak duress pin is a remote-wipe risk — especially with the PAM login trigger."
+                    info "Use a longer passphrase, or set DURESSD_ALLOW_WEAK=1 to override (not advised)."
+                else
+                    break
+                fi
+                if (( ++attempts >= 3 )); then
+                    bad "Too many attempts — aborting configure."; return 1
+                fi
+            done
             good "Password type: custom (Argon2id hash will be stored)"
             ;;
         *)
@@ -297,11 +440,31 @@ cmd_configure() {
     info "  Clears the TPM so a TPM-sealed unlock key can never be reused."
     echo >&2
 
+    local wipe_secureboot_keys
+    wipe_secureboot_keys=$(yn_bool "$(ask \
+        "Phase 1.7 — clear Secure Boot keys (PK/KEK/db)?  opt-in, risky        [y/N]: ")")
+    if [[ "$wipe_secureboot_keys" == true ]]; then
+        warn "  Secure Boot keys cleared — the machine will NOT Secure-Boot until keys"
+        warn "  are re-enrolled. IRREVERSIBLE and best-effort (needs efitools/sbctl +"
+        warn "  Setup Mode). luksErase already destroys the data regardless."
+    else
+        info "  Leaves Secure Boot intact (safe default; your sbctl setup survives)."
+    fi
+    echo >&2
+
     local wipe_full_device
     wipe_full_device=$(yn_bool "$(ask \
         "Phase 3 — overwrite entire parent block device(s) + RAID teardown?   [y/N]: ")")
-    [[ "$wipe_full_device" == true ]] && \
-        warn "Phase 3 can take many minutes — it overwrites every sector."
+    if [[ "$wipe_full_device" == true ]]; then
+        local _b _gib _mins
+        _b=$(lsblk -bdno SIZE,TYPE 2>/dev/null | awk '$2=="disk"{s+=$1} END{print s+0}')
+        _gib=$(( _b / 1024 / 1024 / 1024 ))
+        _mins=$(( _b / 1024 / 1024 / 100 / 60 ))     # ~100 MB/s, conservative estimate
+        warn "Phase 3 overwrites EVERY sector of all parent disks: ~${_gib} GiB total."
+        warn "At ~100 MB/s that is roughly ${_mins} min — far longer on HDD/USB, and it"
+        warn "likely will NOT finish under duress. luksErase (Phase 1) already makes the"
+        warn "data irrecoverable; Phase 3 only adds deniability. Leave OFF unless sure."
+    fi
     echo >&2
 
     local wipe_countdown
@@ -309,22 +472,6 @@ cmd_configure() {
     [[ "$wipe_countdown" =~ ^[0-9]+$ ]] || wipe_countdown=0
     if (( wipe_countdown > 0 )); then
         good "A ${wipe_countdown}s countdown will run before each wipe — disconnect to abort"
-    fi
-
-    # If a config already exists, the daemon requires the CURRENT passphrase to
-    # re-key (so CONFIGURE can't silently overwrite the oracle — it would otherwise
-    # bypass change-passphrase's old-passphrase check). Detect via STATUS (stderr
-    # rendering suppressed; the OK payload on stdout carries configured=true/false)
-    # and collect the current passphrase, passed as the optional trailing argument.
-    local cur_arg=() st
-    st=$(send_cmd "$CYN" STATUS 2>/dev/null || true)
-    if [[ "$st" == *"configured=true"* ]]; then
-        echo >&2
-        warn "Already configured — reconfiguring re-keys the duress oracle."
-        info "The CURRENT passphrase is required to authorize this change."
-        local cur_pass
-        cur_pass=$(read_pass "Current duress passphrase: ")
-        cur_arg=( "$(b64 "$cur_pass")" )
     fi
 
     echo >&2
@@ -338,7 +485,12 @@ cmd_configure() {
         "$wipe_countdown" \
         "$wipe_boot_artifacts" \
         "$wipe_hardware_keys" \
-        ${cur_arg[@]+"${cur_arg[@]}"}
+        "$wipe_secureboot_keys" \
+        ${cur_arg[@]+"${cur_arg[@]}"} || return
+
+    echo >&2
+    privilege_guide >&2
+    echo >&2
 }
 
 # ── unconfigure ───────────────────────────────────────────────────────────────
@@ -359,10 +511,55 @@ cmd_test() {
     info "Allocates a 10 MiB LUKS2 scratch file and runs the full wipe chain"
     info "(luksErase → wipefs) on it.  No real device is touched."
     echo >&2
-    local pass
-    pass=$(read_pass "Duress passphrase: ")
+
+    if is_configured; then
+        # Configured: gate the test on your REAL duress passphrase, exactly as a
+        # real trigger would, then run the scratch wipe.
+        local pass
+        pass=$(read_pass "Duress passphrase: ")
+        echo >&2
+        send_cmd "$GRN" TRIGGER_TEST "$(b64 "$pass")"
+        return
+    fi
+
+    # Not configured yet: don't take a passphrase only to reject it. Offer a
+    # one-off rehearsal, and let you pick HOW to authenticate it — mirroring the
+    # two `configure` choices. Either way nothing is stored; the scratch wipe is
+    # on a throwaway 10 MiB file. This is purely to feel the flow before you
+    # commit to `duressd configure`.
+    warn "Not configured yet — no stored passphrase to verify against."
+    info "You can still run a one-off test.  Choose how to authenticate it:"
+    info "  1) An existing LUKS passphrase  (verified against your real disks, read-only)"
+    info "  2) A custom one-off passphrase  (throwaway Argon2id oracle)"
+    info "  (anything else cancels)"
     echo >&2
-    send_cmd "$GRN" TRIGGER_TEST "$(b64 "$pass")"
+    local choice
+    choice=$(ask "Choice [1/2]: ")
+    case "$choice" in
+        1)
+            # LUKS: the daemon scans your disks for one this passphrase unlocks,
+            # exactly as a configured LUKS trigger would — then wipes scratch.
+            echo >&2
+            local lp
+            lp=$(read_pass "LUKS passphrase to test (the daemon finds which disk it unlocks): ")
+            echo >&2
+            send_cmd "$GRN" TRIGGER_TEST "$(b64 "$lp")" adhoc-luks
+            ;;
+        2)
+            # Custom: build a throwaway Argon2id oracle, prove the verify path (a
+            # mistyped confirmation is rejected), then wipe scratch, then discard.
+            echo >&2
+            local p1 p2
+            p1=$(read_pass "Set a one-off test passphrase: ")
+            p2=$(read_pass "Confirm test passphrase: ")
+            echo >&2
+            send_cmd "$GRN" TRIGGER_TEST "$(b64 "$p1")" adhoc "$(b64 "$p2")"
+            ;;
+        *)
+            info "No test run.  Set up for real with:  duressd configure"
+            return 1
+            ;;
+    esac
 }
 
 # ── dry run — preview every REAL target, touch nothing ────────────────────────
@@ -375,6 +572,7 @@ cmd_dryrun() {
     info "configured targets, then lists exactly what a real trigger would destroy."
     good "Non-destructive: no device, header, boot partition, TPM or power state is changed."
     echo >&2
+    require_configured || return 1
     local pass
     pass=$(read_pass "Duress passphrase: ")
     echo >&2
@@ -390,6 +588,8 @@ cmd_trigger() {
     warn "System powers off immediately when done."
     warn "THIS CANNOT BE UNDONE."
     echo >&2
+
+    require_configured || return 1
 
     local confirm
     confirm=$(ask "Type ${RED}${BLD}WIPE${RST} to confirm: ")
@@ -438,7 +638,9 @@ cmd_trigger_remote() {
     if [[ "$dry" == true ]]; then
         send_cmd "$GRN" TRIGGER_DRYRUN "$(b64 "$pass")"
     else
-        send_cmd "$RED" TRIGGER "$(b64 "$pass")"
+        # 'remote' mode: a network blip during the countdown must NOT abort the
+        # wipe (unlike the interactive trigger, where Ctrl-C/disconnect aborts).
+        send_cmd "$RED" TRIGGER "$(b64 "$pass")" remote
     fi
 }
 
@@ -994,6 +1196,7 @@ cmd_verify() {
     info "Tests that your duress passphrase authenticates correctly"
     info "without triggering any wipe."
     echo >&2
+    require_configured || return 1
     local pass
     pass=$(read_pass "Duress passphrase: ")
     echo >&2
@@ -1008,14 +1211,48 @@ cmd_verify() {
     return $rc
 }
 
+# Map missing-tool binary names to their Arch + Debian packages and print
+# copy-paste install commands. The health check reports tools by binary name
+# (e.g. "dmsetup"), but users install packages (e.g. "device-mapper" on Arch),
+# so a bare "missing: dmsetup" leaves them guessing. Unknown tools fall back to
+# the binary name as the package (a reasonable guess on both distros).
+_tool_pkg_hint() {
+    local arch_pkgs="" deb_pkgs="" t ap dp
+    for t in $1; do
+        case "$t" in
+            cryptsetup)    ap=cryptsetup;    dp=cryptsetup ;;
+            wipefs|lsblk|blkdiscard|findmnt|setsid)
+                           ap=util-linux;    dp=util-linux ;;
+            dmsetup)       ap=device-mapper; dp=dmsetup ;;
+            dd|shred)      ap=coreutils;     dp=coreutils ;;
+            openssl)       ap=openssl;       dp=openssl ;;
+            efibootmgr)    ap=efibootmgr;    dp=efibootmgr ;;
+            tpm2_clear)    ap=tpm2-tools;    dp=tpm2-tools ;;
+            efi-updatevar) ap=efitools;      dp=efitools ;;
+            sbctl)         ap=sbctl;         dp=sbctl ;;
+            mkinitcpio)    ap=mkinitcpio;    dp="" ;;      # Arch-only
+            *)             ap="$t";          dp="$t" ;;    # best-effort fallback
+        esac
+        [[ -n "$ap" && " $arch_pkgs " != *" $ap "* ]] && arch_pkgs+="${arch_pkgs:+ }$ap"
+        [[ -n "$dp" && " $deb_pkgs "  != *" $dp "* ]] && deb_pkgs+="${deb_pkgs:+ }$dp"
+    done
+    [[ -n "$arch_pkgs" ]] && printf '     %sArch:%s   sudo pacman -S %s\n'   "${DIM}" "${RST}" "$arch_pkgs" >&2
+    [[ -n "$deb_pkgs"  ]] && printf '     %sDebian:%s sudo apt install %s\n' "${DIM}" "${RST}" "$deb_pkgs"  >&2
+}
+
 # ── health check ──────────────────────────────────────────────────────────────
 cmd_health() {
     section "System Health Check"
     echo >&2
 
     if [[ ! -S "$SOCKET" ]]; then
-        bad "daemon socket not found at $SOCKET"
-        info "  Is the service running?  systemctl status ${SERVICE}"
+        if socket_hidden_by_perms; then
+            bad "no permission to reach the daemon socket at $SOCKET"
+            info "  The socket is root-only — run this command with sudo."
+        else
+            bad "daemon socket not found at $SOCKET"
+            info "  Is the service running?  systemctl status ${SERVICE}"
+        fi
         return 1
     fi
 
@@ -1030,7 +1267,9 @@ cmd_health() {
                 case "$level" in
                     ok)   printf '  %s✔  %-24s%s  %s\n' "${GRN}" "${key}" "${RST}" "${msg}" >&2 ;;
                     warn) printf '  %s⚠  %-24s%s  %s\n' "${YLW}" "${key}" "${RST}" "${msg}" >&2 ;;
-                    fail) printf '  %s✘  %-24s%s  %s\n' "${RED}" "${key}" "${RST}" "${msg}" >&2; rc=1 ;;
+                    fail) printf '  %s✘  %-24s%s  %s\n' "${RED}" "${key}" "${RST}" "${msg}" >&2; rc=1
+                          # Missing required tools → show how to install them on Arch + Debian.
+                          [[ "$key" == required_tools && "$msg" == missing:* ]] && _tool_pkg_hint "${msg#missing: }" ;;
                 esac
                 ;;
             OK)
@@ -1050,7 +1289,7 @@ cmd_health() {
         ok)   good "All checks passed — system ready" ;;
         warn) warn "Health check complete — some warnings" ;;
         fail) bad  "One or more checks failed — see above" ;;
-        *)    warn "No response from daemon" ;;
+        *)    bad  "No response from daemon — is the service running?"; rc=1 ;;
     esac
     _warn_pam_dryrun
     echo >&2
@@ -1063,19 +1302,29 @@ cmd_change_passphrase() {
     info "Only available for password type 'custom' (Argon2id)."
     info "For LUKS type, use: cryptsetup luksChangeKey <device>"
     echo >&2
-    local old_pass new_pass confirm
+    local old_pass new_pass confirm minlen="${DURESSD_MIN_PASSPHRASE:-8}" attempts=0
     old_pass=$(read_pass "Current duress passphrase: ")
     echo >&2
-    new_pass=$(read_pass "New duress passphrase: ")
-    echo >&2
-    confirm=$(read_pass "Confirm new passphrase: ")
-    echo >&2
-    if [[ "$new_pass" != "$confirm" ]]; then
-        bad "New passphrases do not match."; return 1
-    fi
-    if [[ "$new_pass" == "$old_pass" ]]; then
-        bad "New passphrase is the same as the current one."; return 1
-    fi
+    # Re-prompt on a typo / reuse / weak pin rather than aborting outright.
+    while true; do
+        new_pass=$(read_pass "New duress passphrase: ")
+        echo >&2
+        confirm=$(read_pass "Confirm new passphrase: ")
+        echo >&2
+        if [[ "$new_pass" != "$confirm" ]]; then
+            bad "New passphrases do not match — try again."
+        elif [[ "$new_pass" == "$old_pass" ]]; then
+            bad "New passphrase is the same as the current one — choose a different one."
+        elif (( ${#new_pass} < minlen )) && [[ "${DURESSD_ALLOW_WEAK:-}" != 1 ]]; then
+            bad "New passphrase too short (${#new_pass} chars; minimum ${minlen})."
+            info "Set DURESSD_ALLOW_WEAK=1 to override (not advised)."
+        else
+            break
+        fi
+        if (( ++attempts >= 3 )); then
+            bad "Too many attempts — aborting."; return 1
+        fi
+    done
     info "Replacing Argon2id keyslot — this may take ~3 s…"
     send_cmd "$CYN" CHANGE_PASSPHRASE "$(b64 "$old_pass")" "$(b64 "$new_pass")"
 }
@@ -1105,20 +1354,29 @@ cmd_passgen() {
             info "Hex passphrase (32 chars):"
             ;;
         3)
-            local wordfile=/usr/share/dict/words
+            local wordfile="${DURESSD_WORDLIST:-/usr/share/dict/words}"
             if [[ ! -f "$wordfile" ]]; then
-                bad "/usr/share/dict/words not found"
+                bad "word list not found: $wordfile"
                 info "Install a word list:  apt install wamerican  /  pacman -S words"
+                info "(or point DURESSD_WORDLIST at your own list)"
                 return 1
             fi
             local word_count
             word_count=$(wc -l < "$wordfile")
-            local -a words=()
-            for (( i=0; i<4; i++ )); do
+            if (( word_count < 1 )); then
+                bad "Word list '$wordfile' is empty"; return 1
+            fi
+            # Keep drawing until we have 4 non-empty words — a blank line in the
+            # list must never silently shorten the passphrase. Bound the attempts.
+            local -a words=(); local tries=0
+            while (( ${#words[@]} < 4 )); do
                 local idx=$(( 0x$(openssl rand -hex 3) % word_count + 1 ))
                 local w
                 w=$(sed -n "${idx}p" "$wordfile" | tr -d "'" | tr '[:upper:]' '[:lower:]' | tr -d '\n')
                 [[ -n "$w" ]] && words+=("$w")
+                if (( ++tries > 64 )); then
+                    bad "Could not draw 4 usable words from '$wordfile'"; return 1
+                fi
             done
             pass=$(IFS=-; echo "${words[*]}")
             info "Diceware passphrase (4 words):"
@@ -1134,6 +1392,7 @@ cmd_passgen() {
 # ── logs ──────────────────────────────────────────────────────────────────────
 cmd_logs() {
     local n="${1:-50}"
+    [[ "$n" =~ ^[0-9]+$ ]] || n=50          # guard: journalctl -n needs an integer
     section "duressd service logs (last ${n} lines)"
     echo >&2
     if ! command -v journalctl &>/dev/null; then
@@ -1160,13 +1419,27 @@ cmd_install_shortcuts() {
     local desktop_dir="${HOME:-/root}/Desktop"
     install -d "$desktop_dir"
 
-    cat > "$desktop_dir/duressd-test.desktop" <<'DESK'
+    # Pick a terminal emulator that actually EXISTS: `x-terminal-emulator` is a
+    # Debian update-alternatives name and is absent on Arch/Fedora/etc, so the old
+    # launchers silently did nothing there. Honour DURESSD_TERMINAL, else probe the
+    # common ones (all of these take `-e CMD`). konsole first for KDE.
+    local term="" t
+    for t in "${DURESSD_TERMINAL:-}" konsole alacritty foot kitty xterm x-terminal-emulator; do
+        [[ -n "$t" ]] && command -v "$t" &>/dev/null && { term="$t"; break; }
+    done
+    if [[ -z "$term" ]]; then
+        bad "No terminal emulator found (tried konsole, alacritty, foot, kitty, xterm)."
+        info "Install one, or set DURESSD_TERMINAL to your terminal, and re-run."
+        return 1
+    fi
+
+    cat > "$desktop_dir/duressd-test.desktop" <<DESK
 [Desktop Entry]
 Version=1.0
 Type=Application
 Name=Duress — TEST Wipe
 Comment=Non-destructive dry run of the wipe chain (safe)
-Exec=x-terminal-emulator -e sh -c 'duressd test; read -rp "Press Enter to close" _'
+Exec=$term -e sh -c 'duressd test; read -rp "Press Enter to close" _'
 Icon=security-high
 Terminal=false
 Categories=Security;System;
@@ -1174,13 +1447,13 @@ Keywords=wipe;luks;duress;test;
 DESK
     chmod +x "$desktop_dir/duressd-test.desktop"
 
-    cat > "$desktop_dir/duressd-wipe.desktop" <<'DESK'
+    cat > "$desktop_dir/duressd-wipe.desktop" <<DESK
 [Desktop Entry]
 Version=1.0
 Type=Application
 Name=Duress — REAL Wipe
 Comment=DESTRUCTIVE: permanently destroys all LUKS volumes and powers off
-Exec=x-terminal-emulator -e sh -c 'duressd trigger; read -rp "Press Enter to close" _'
+Exec=$term -e sh -c 'duressd trigger; read -rp "Press Enter to close" _'
 Icon=security-low
 Terminal=false
 Categories=Security;System;
@@ -1188,7 +1461,7 @@ Keywords=wipe;luks;duress;destroy;
 DESK
     chmod +x "$desktop_dir/duressd-wipe.desktop"
 
-    good "Desktop shortcuts written to $desktop_dir/"
+    good "Desktop shortcuts written to $desktop_dir/ (terminal: $term)"
     info "  duressd-test.desktop  — green (non-destructive)"
     info "  duressd-wipe.desktop  — red   (destructive)"
 }
@@ -1247,7 +1520,14 @@ cmd_menu() {
             8) cmd_passgen ;;
             9) cmd_verify ;;
             0) cmd_wipe_unused ;;
-            d|D) cmd_install_shortcuts ;;
+            d|D)
+                # The menu runs under sudo; the launchers belong on the desktop
+                # of the user who opened it, not root's.
+                if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
+                    sudo -H -u "$SUDO_USER" -- "$0" install-shortcuts || true
+                else
+                    cmd_install_shortcuts
+                fi ;;
             p|P) cmd_dryrun ;;
             t|T) cmd_test ;;
             W) cmd_trigger ;;
@@ -1294,6 +1574,8 @@ ${BLD}Aliases:${RST}
   dwipe_test   →  duressd test
   dwipe_real   →  duressd trigger
 
+$(privilege_guide)
+
 With no command, opens the interactive menu.
 EOF
     exit 1
@@ -1305,6 +1587,8 @@ EOF
 if [[ "${DURESSD_LIB_ONLY:-}" == 1 ]]; then
     return 0 2>/dev/null || exit 0
 fi
+
+ensure_daemon_access "$@"
 
 if [[ $# -eq 0 ]]; then
     cmd_menu

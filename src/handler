@@ -83,7 +83,8 @@ load_config() {
         key="${line%%=*}"; val="${line#*=}"
         case "$key" in
             CONFIGURED|PASSWORD_TYPE|VERIFY_DEVICE|OVERWRITE_LUKS_HEADER|\
-            WIPE_FULL_DEVICE|WIPE_BOOT_ARTIFACTS|WIPE_HARDWARE_KEYS|WIPE_COUNTDOWN)
+            WIPE_FULL_DEVICE|WIPE_BOOT_ARTIFACTS|WIPE_HARDWARE_KEYS|WIPE_COUNTDOWN|\
+            WIPE_SECUREBOOT_KEYS)
                 printf -v "$key" '%s' "$val" ;;
         esac
     done < "$CFGFILE"
@@ -120,6 +121,24 @@ verify_passphrase() {
     esac
 }
 
+# Scan in-scope block devices for a LUKS container the passphrase unlocks, and
+# echo its path (empty + rc1 if none). Read-only: --test-passphrase never opens
+# or modifies a device. Shared by configure (stores it as VERIFY_DEVICE) and the
+# one-off LUKS test.
+scan_luks_for_passphrase() {
+    local pass="$1" dev
+    while IFS= read -r dev; do
+        _is_block "$dev" || continue
+        _in_scope "$dev" || continue
+        cryptsetup isLuks "$dev" 2>/dev/null || continue
+        if printf '%s' "$pass" | \
+           cryptsetup open --test-passphrase --key-file=- "$dev" 2>/dev/null; then
+            printf '%s' "$dev"; return 0
+        fi
+    done < <(lsblk -lnpo NAME 2>/dev/null)
+    return 1
+}
+
 # ── Argon2id keyslot bootstrap ────────────────────────────────────────────────
 # 8 MiB covers the default LUKS2 header (4 MiB metadata + 4 MiB keyslots).
 # No usable data area — the file exists purely as a KDF oracle.
@@ -127,11 +146,14 @@ create_passphrase_luks() {
     local pass="$1"
     dd if=/dev/zero of="$PASSPHRASE_LUKS" bs=1M count=8 2>/dev/null
     chmod 0600 "$PASSPHRASE_LUKS"
+    # NB: the KDF benchmark flag is --iter-time (milliseconds); there is no
+    # --pbkdf-time option (cryptsetup rejects it with a usage error, which the
+    # 2>/dev/null here would otherwise hide). Target ~3 s of argon2id.
     printf '%s' "$pass" | cryptsetup luksFormat \
         --type luks2 --batch-mode \
         --pbkdf argon2id \
         --pbkdf-memory 131072 \
-        --pbkdf-time 3 \
+        --iter-time 3000 \
         --key-file=- \
         "$PASSPHRASE_LUKS" 2>/dev/null
 }
@@ -544,11 +566,22 @@ wipe_boot_artifacts() {
     if [[ -d "${DURESSD_EFI_DIR:-/sys/firmware/efi}" ]] && command -v efibootmgr &>/dev/null \
        && [[ -z "${DURESSD_TARGET_DEVICES:-}" ]]; then
         prog 48 "Boot wipe — clearing UEFI NVRAM boot entries"
-        local bootnum
-        while read -r bootnum; do
-            drun "boot wipe — delete UEFI NVRAM boot entry Boot${bootnum}"
-            mutate efibootmgr -b "$bootnum" -B &>/dev/null || true
-        done < <(efibootmgr 2>/dev/null | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p')
+        # Match ONLY real Boot#### entries (exactly 4 hex) — BootOrder / BootCurrent
+        # / BootNext have a non-hex char after "Boot" so they never match. Two
+        # passes: some firmware leaves entries behind on the first delete, so
+        # re-read and delete any survivors before giving up.
+        local bootnum _pass _left
+        for _pass in 1 2; do
+            _left=0
+            while IFS= read -r bootnum; do
+                [[ -n "$bootnum" ]] || continue
+                _left=1
+                drun "boot wipe — delete UEFI NVRAM boot entry Boot${bootnum}"
+                mutate efibootmgr -b "$bootnum" -B &>/dev/null || true
+            done < <(efibootmgr 2>/dev/null | grep -oE '^Boot[0-9A-Fa-f]{4}' | cut -c5-)
+            (( DRYRUN )) && break      # one pass previews everything
+            (( _left )) || break       # nothing left to delete
+        done
     fi
 }
 
@@ -655,6 +688,46 @@ wipe_hardware_keys() {
     return 0
 }
 
+# Phase 1.7 — optional (WIPE_SECUREBOOT_KEYS=true), OFF by default.
+# Best-effort clear of the Secure Boot key variables (db, KEK, PK) so the machine
+# will not Secure-Boot until keys are re-enrolled. HONEST LIMITATION: in Secure
+# Boot "User Mode" the firmware only accepts signed updates to these vars, so a
+# clear usually needs the current PK/KEK (which you will not have under duress) or
+# the machine to be in "Setup Mode". luksErase (Phase 1) already made the data
+# irrecoverable — this only tears down the trusted-boot state. Real hardware only.
+wipe_secureboot_keys() {
+    if [[ -n "${DURESSD_TARGET_DEVICES:-}" ]]; then
+        prog 51 "Secure Boot wipe — skipped (test mode)"; return 0
+    fi
+    if [[ ! -d "${DURESSD_EFI_DIR:-/sys/firmware/efi}" ]]; then
+        prog 51 "Secure Boot wipe — not an EFI system, nothing to do"
+        dnote "not an EFI system — no Secure Boot keys to clear"
+        return 0
+    fi
+    if (( DRYRUN )); then
+        drun "clear Secure Boot keys db, KEK, PK (efi-updatevar/sbctl) — the machine will not Secure-Boot until re-enrolled (needs Setup Mode; luksErase already destroyed the data)"
+        return 0
+    fi
+    prog 51 "Secure Boot wipe — attempting to clear db/KEK/PK"
+    local did=0 v
+    if command -v efi-updatevar &>/dev/null; then
+        # Clear db and KEK first, PK last (clearing PK drops the firmware to Setup
+        # Mode). -f /dev/null writes an empty signature list.
+        for v in db KEK PK; do
+            efi-updatevar -f /dev/null "$v" &>/dev/null && did=1
+        done
+    elif command -v sbctl &>/dev/null; then
+        sbctl reset &>/dev/null && did=1
+    fi
+    if (( did )); then
+        prog 51 "Secure Boot wipe — key clear requested (verify it took; may require Setup Mode)"
+    else
+        prog 51 "Secure Boot wipe — could NOT clear keys (needs efitools/sbctl + Setup Mode); data is already gone via luksErase"
+        dnote "could not clear Secure Boot keys — install efitools/sbctl or put the firmware in Setup Mode"
+    fi
+    return 0
+}
+
 # Phase 4 — always.
 # Double --force makes systemd call reboot(RB_POWER_OFF) directly instead of
 # doing a graceful teardown that would try to stop this running daemon.
@@ -682,7 +755,13 @@ phase4_poweroff() {
     local _d
     for _d in "$@"; do blockdev --flushbufs "$_d" 2>/dev/null || true; done
     # Settle: let the device commit its internal write cache before power is cut.
-    sleep 4 2>/dev/null || { local _w; for (( _w=0; _w<400000000; _w++ )); do :; done; }
+    # Configurable (DURESSD_SETTLE_SECS, default 4) — cheap/slow media that ignore
+    # fdatasync need longer; fast NVMe needs almost none. The busy-wait is only a
+    # fallback for when `sleep` is no longer loadable (root wiped); it scales with
+    # the chosen seconds so the setting still has an effect there.
+    local _settle="${DURESSD_SETTLE_SECS:-4}"
+    [[ "$_settle" =~ ^[0-9]+$ ]] || _settle=4
+    sleep "$_settle" 2>/dev/null || { local _w; for (( _w=0; _w < _settle*100000000; _w++ )); do :; done; }
     sync 2>/dev/null || true
     echo s > /proc/sysrq-trigger    2>/dev/null || true
     systemctl poweroff --force --force 2>/dev/null &      # best-effort if / still works
@@ -772,6 +851,14 @@ wipe_real() {
         plan_skip "disabled (WIPE_HARDWARE_KEYS=false)"
     fi
 
+    if [[ "${WIPE_SECUREBOOT_KEYS:-false}" == true ]]; then
+        dhead "Phase 1.7 — Secure Boot key wipe (db/KEK/PK)"
+        wipe_secureboot_keys
+    elif (( DRYRUN )); then
+        plan_head "Phase 1.7 — Secure Boot key wipe"
+        plan_skip "disabled (WIPE_SECUREBOOT_KEYS=false)"
+    fi
+
     if [[ "${OVERWRITE_LUKS_HEADER:-false}" == true ]] \
     && [[ "${WIPE_FULL_DEVICE:-false}"      != true ]]; then
         dhead "Phase 2 — LUKS header-region overwrite"
@@ -833,11 +920,48 @@ wipe_test() {
     prog 100 "TEST_COMPLETE"
 }
 
+# ── run_test_adhoc — one-off test for an UNCONFIGURED system ──────────────────
+# There is no stored oracle to verify against, so build a throwaway Argon2id
+# oracle from `build_pass`, then verify `confirm` against it: a mistyped
+# confirmation is rejected exactly as cryptsetup rejects a wrong duress
+# passphrase (so the wrong-password path is genuinely exercised, not faked).
+# Then run the standard scratch wipe. PASSPHRASE_LUKS/PASSWORD_TYPE are overridden
+# with `local` (dynamic scope) so create/verify operate on the temp oracle and
+# the real config is never created or touched. The oracle is erased + shredded
+# whether verification passes or fails.
+run_test_adhoc() {
+    local build_pass="$1" confirm="$2"
+    local PASSWORD_TYPE=custom PASSPHRASE_LUKS
+    PASSPHRASE_LUKS=$(mktemp /tmp/duressd-adhoc-XXXXXX)
+    prog 2 "Building one-off Argon2id oracle (~3 s)"
+    create_passphrase_luks "$build_pass"
+    prog 8 "Verifying passphrase against the one-off oracle"
+    if ! verify_custom "$confirm"; then
+        destroy_passphrase_luks
+        die "Passphrase incorrect — the confirmation did not match"
+    fi
+    destroy_passphrase_luks
+    wipe_test
+}
+
+# ── run_test_adhoc_luks — one-off LUKS test for an UNCONFIGURED system ────────
+# Verifies the supplied passphrase against the real LUKS disks exactly as a
+# configured LUKS trigger would (read-only --test-passphrase; nothing is opened,
+# modified or stored), then runs the standard scratch wipe.
+run_test_adhoc_luks() {
+    local pass="$1" dev
+    prog 2 "Scanning block devices for one your passphrase unlocks"
+    dev=$(scan_luks_for_passphrase "$pass") \
+        || die "Passphrase did not unlock any LUKS container on this system"
+    prog 8 "Passphrase verified against $dev"
+    wipe_test
+}
+
 # ── command handlers ──────────────────────────────────────────────────────────
 cmd_status() {
     local state configured=false
     local password_type=none verify_device="" overwrite=false
-    local wipe_full=false wipe_boot=false wipe_hw=false countdown=0
+    local wipe_full=false wipe_boot=false wipe_hw=false wipe_sb=false countdown=0
     state=$(get_state)
 
     if load_config 2>/dev/null; then
@@ -848,6 +972,7 @@ cmd_status() {
         wipe_full="${WIPE_FULL_DEVICE:-false}"
         wipe_boot="${WIPE_BOOT_ARTIFACTS:-false}"
         wipe_hw="${WIPE_HARDWARE_KEYS:-false}"
+        wipe_sb="${WIPE_SECUREBOOT_KEYS:-false}"
         countdown="${WIPE_COUNTDOWN:-0}"
     fi
 
@@ -859,6 +984,7 @@ cmd_status() {
        "wipe_full_device=${wipe_full}" \
        "wipe_boot_artifacts=${wipe_boot}" \
        "wipe_hardware_keys=${wipe_hw}" \
+       "wipe_secureboot_keys=${wipe_sb}" \
        "wipe_countdown=${countdown}"
 }
 
@@ -873,6 +999,7 @@ cmd_configure() {
     countdown="${argv[5]}"
     wipe_boot="${argv[6]:-false}"
     local wipe_hw="${argv[7]:-false}"
+    local wipe_sb="${argv[8]:-false}"      # Secure Boot key wipe (opt-in)
 
     # Validate inputs from the (root-only) socket defensively. password_type is an
     # allowlist — this both rejects garbage and blocks a newline smuggled through
@@ -893,8 +1020,8 @@ cmd_configure() {
     # populates the OLD config that verify_passphrase then checks against.
     if load_config 2>/dev/null && [[ "${CONFIGURED:-false}" == true ]]; then
         local cur_pass=""
-        [[ "${#argv[@]}" -ge 9 && -n "${argv[8]:-}" ]] \
-            && cur_pass=$(printf '%s' "${argv[8]}" | base64 -d)
+        [[ "${#argv[@]}" -ge 10 && -n "${argv[9]:-}" ]] \
+            && cur_pass=$(printf '%s' "${argv[9]}" | base64 -d)
         [[ -n "$cur_pass" ]] \
             || die "Already configured — reconfiguring requires the current passphrase (or unconfigure first)"
         verify_passphrase "$cur_pass" \
@@ -921,19 +1048,8 @@ cmd_configure() {
     local verify_dev=""
     if [[ "$password_type" == luks ]]; then
         prog 10 "Scanning block devices to locate your LUKS container"
-        while IFS= read -r dev; do
-            _is_block "$dev" || continue
-            _in_scope "$dev" || continue
-            if cryptsetup isLuks "$dev" 2>/dev/null; then
-                prog 20 "Trying passphrase against $dev"
-                if printf '%s' "$luks_pass" | \
-                   cryptsetup open --test-passphrase --key-file=- "$dev" 2>/dev/null; then
-                    verify_dev="$dev"
-                    break
-                fi
-            fi
-        done < <(lsblk -lnpo NAME 2>/dev/null)
-        [[ -n "$verify_dev" ]] || die "Passphrase did not match any LUKS container on this system"
+        verify_dev=$(scan_luks_for_passphrase "$luks_pass") \
+            || die "Passphrase did not match any LUKS container on this system"
         prog 35 "Passphrase verified — using $verify_dev for future auth"
     else
         prog 20 "Custom passphrase — no LUKS device scan needed"
@@ -941,7 +1057,11 @@ cmd_configure() {
 
     if [[ "$password_type" == custom ]]; then
         prog 45 "Hashing custom passphrase with Argon2id (~3 s)"
-        create_passphrase_luks "$duress_pass"
+        # Fail loudly if the oracle does not build: writing CONFIGURED=true over a
+        # broken oracle would leave a config that rejects even the CORRECT
+        # passphrase — i.e. a duress trigger that refuses to fire.
+        create_passphrase_luks "$duress_pass" \
+            || die "Could not store the duress passphrase (cryptsetup error) — not configured"
     else
         destroy_passphrase_luks
     fi
@@ -955,6 +1075,7 @@ OVERWRITE_LUKS_HEADER=${overwrite}
 WIPE_FULL_DEVICE=${wipe_full}
 WIPE_BOOT_ARTIFACTS=${wipe_boot}
 WIPE_HARDWARE_KEYS=${wipe_hw}
+WIPE_SECUREBOOT_KEYS=${wipe_sb}
 WIPE_COUNTDOWN=${countdown}
 EOF
     chmod 0600 "$CFGFILE"
@@ -1117,6 +1238,13 @@ cmd_change_passphrase() {
     old_pass=$(printf '%s' "${argv[0]}" | base64 -d)
     new_pass=$(printf '%s' "${argv[1]}" | base64 -d)
 
+    # Authoritative minimum-strength check — change-passphrase must NOT be a way to
+    # downgrade to a weak (remotely-typeable) duress pin that configure would reject.
+    local minlen="${DURESSD_MIN_PASSPHRASE:-8}"
+    if (( ${#new_pass} < minlen )) && [[ "${DURESSD_ALLOW_WEAK:-}" != 1 ]]; then
+        die "New passphrase too short (${#new_pass} chars; minimum ${minlen}) — a weak pin is a remote-wipe risk (set DURESSD_ALLOW_WEAK=1 to override)"
+    fi
+
     prog 20 "Verifying current passphrase"
     verify_passphrase "$old_pass" || die "Current passphrase incorrect"
 
@@ -1141,28 +1269,44 @@ acquire_lock() {
 # variables, which are only valid inside a function body.
 run_trigger() {
     [[ "${#argv[@]}" -ge 1 ]] || die "Missing passphrase"
-    local pass
+    local pass mode
     pass=$(printf '%s' "${argv[0]}" | base64 -d)
-    prog 0 "Verifying passphrase"
+    mode="${argv[1]:-local}"        # 'remote' from trigger-remote; else interactive
     load_config || die "Not configured"
+    prog 0 "Verifying passphrase"
     verify_passphrase "$pass" || die "Passphrase incorrect"
     acquire_lock
 
-    # Optional countdown — client disconnect during this window aborts the
-    # wipe cleanly.  printf returns non-zero when the socket is closed, and
-    # || exit 0 catches that without starting the wipe.
+    # Optional countdown. INTERACTIVE: a client disconnect (Ctrl-C) aborts before
+    # any damage — printf returns non-zero on a closed socket and `|| exit 0`
+    # catches it. REMOTE: the ability to invoke trigger-remote WAS the
+    # authorization, so a network blip must NOT cancel the wipe — ignore write
+    # failures and keep counting down.
     local countdown="${WIPE_COUNTDOWN:-0}"
     if (( countdown > 0 )); then
-        prog 1 "Countdown — close this connection (Ctrl-C) to abort"
         local i
-        for (( i=countdown; i>0; i-- )); do
-            printf 'PROGRESS\t2\tWiping in %ds — Ctrl-C to abort\n' "$i" || exit 0
-            sleep 1
-        done
+        if [[ "$mode" == remote ]]; then
+            prog 1 "Countdown — remote trigger (will NOT abort on disconnect)"
+            for (( i=countdown; i>0; i-- )); do
+                printf 'PROGRESS\t2\tWiping in %ds (remote — committed)\n' "$i" 2>/dev/null || true
+                sleep 1
+            done
+        else
+            prog 1 "Countdown — close this connection (Ctrl-C) to abort"
+            for (( i=countdown; i>0; i-- )); do
+                printf 'PROGRESS\t2\tWiping in %ds — Ctrl-C to abort\n' "$i" || exit 0
+                sleep 1
+            done
+        fi
     fi
 
     prog 3 "Passphrase accepted — starting destructive wipe"
     wipe_real
+    # Reached only when the machine did NOT power off (DURESSD_NO_POWEROFF, e.g.
+    # tests/automation). In production phase 4 powers off before we get here. Emit
+    # a terminal OK so the client sees an explicit completion rather than a dropped
+    # connection (which the CLI now, correctly, treats as failure).
+    ok "Wipe complete — all phases finished"
 }
 
 # ── DRY-RUN handler ───────────────────────────────────────────────────────────
@@ -1211,11 +1355,31 @@ case "$cmd" in
     TRIGGER_TEST)
         [[ "${#argv[@]}" -ge 1 ]] || die "Missing passphrase"
         pass=$(printf '%s' "${argv[0]}" | base64 -d)
-        prog 0 "Verifying passphrase"
-        load_config || die "Not configured"
-        verify_passphrase "$pass" || die "Passphrase incorrect"
-        acquire_lock
-        wipe_test
+        case "${argv[1]:-}" in
+            adhoc)
+                # One-off rehearsal on an UNCONFIGURED system: no stored oracle to
+                # verify against, so build a throwaway one from the supplied
+                # passphrase and prove the verify path against the confirmation.
+                [[ "${#argv[@]}" -ge 3 ]] || die "Missing confirmation passphrase"
+                local confirm; confirm=$(printf '%s' "${argv[2]}" | base64 -d)
+                acquire_lock
+                run_test_adhoc "$pass" "$confirm"
+                ;;
+            adhoc-luks)
+                # One-off LUKS rehearsal on an UNCONFIGURED system: verify the
+                # passphrase against the real disks (read-only), as a configured
+                # LUKS trigger would, then run the scratch wipe.
+                acquire_lock
+                run_test_adhoc_luks "$pass"
+                ;;
+            *)
+                load_config || die "Not configured"
+                prog 0 "Verifying passphrase"
+                verify_passphrase "$pass" || die "Passphrase incorrect"
+                acquire_lock
+                wipe_test
+                ;;
+        esac
         ok "Test complete — all phases passed"
         ;;
 
@@ -1244,8 +1408,8 @@ case "$cmd" in
     VERIFY)
         [[ "${#argv[@]}" -ge 1 ]] || die "Missing passphrase"
         pass=$(printf '%s' "${argv[0]}" | base64 -d)
-        prog 0 "Verifying passphrase"
         load_config || die "Not configured"
+        prog 0 "Verifying passphrase"
         verify_passphrase "$pass" || die "Passphrase incorrect"
         ok "Passphrase verified — authentication is working correctly"
         ;;
