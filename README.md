@@ -36,7 +36,7 @@ duressd trigger          ← enter duress passphrase
          │    clear Secure Boot keys (db/KEK/PK), best-effort
          │
          ├─ Phase 2 (optional: overwrite_luks_header=true; skipped if Phase 3 is on)
-         │    openssl rand | dd  →  40 MiB over each LUKS header
+         │    openssl rand | dd  →  each LUKS header region (measured size)
          │    blkdiscard
          │
          ├─ Phase 3 (optional: wipe_full_device=true)
@@ -209,8 +209,8 @@ If the system has no LUKS container, `configure` skips this question and uses `c
 | Phase 1 (always) | `wipefs` + `luksErase` on every LUKS container found | Fast — seconds |
 | Wipe boot artifacts | Scrubs the ESP, unencrypted `/boot`, MBR / BIOS-boot gap, and UEFI NVRAM entries so **no bootable OS remains**. Essential for Qubes (unencrypted `/boot`). | Fast — seconds |
 | Wipe hardware keys | `tpm2_clear` evicts TPM-sealed FDE keys so a TPM-auto-unlock key can never be reused | Instant |
-| Overwrite LUKS header | 40 MiB `openssl rand` over each LUKS partition head + `blkdiscard` | ~1–2 s per device |
-| Wipe full device(s) | Chunked random overwrite of entire parent block device(s), then stops RAID arrays and wipes member superblocks | Slow — minutes per GB |
+| Overwrite LUKS header | `openssl rand` over each LUKS header region (measured per container) + `blkdiscard` | ~1–2 s per device |
+| Wipe full device(s) | Fast RAID destruction, then a chunked random overwrite of the entire non-RAID parent disk(s) | RAID: seconds per disk. Other disks: slow — minutes per GB |
 
 ### Countdown
 
@@ -231,6 +231,7 @@ Run `duressd` with no arguments to open the interactive menu. Option `i` install
 | Command | sudo? |
 |---|---|
 | `configure`, `change-passphrase`, `unconfigure`, `status`, `health`, `scan`, `verify`, `dry-run`, `test`, `wipe-unused`, `trigger`, `install-ssh-trigger`, `install-luks-trigger`, `install-login-trigger`, interactive menu | Yes (on a terminal they ask for sudo themselves) |
+| `verify-wipe <device>` | Yes, to read a block device's raw bytes (asks for sudo itself on a terminal) |
 | `trigger-remote` | Yes (does not ask; fails without root) |
 | `service start`/`stop`/`restart` | Yes |
 | `passgen`, `help`, `service status` | No |
@@ -287,6 +288,25 @@ duressd verify
 
 ---
 
+### `duressd verify-wipe <device>`
+
+**Read-only. Touches nothing — safe on any disk, including the live system disk.** Audits a device *after* a wipe and answers one question: can any tool still identify a structure on it? It probes for a LUKS header (via `cryptsetup isLuks`), a RAID superblock (`mdadm --examine`), a partition table and filesystem signatures (`blkid -p`) on the device and on any partition that still enumerates, and reports a byte readout of the first and last 4 MiB.
+
+```bash
+sudo duressd verify-wipe /dev/sdb              # audit a disk you just wiped
+sudo duressd verify-wipe /dev/sdb --json       # machine-readable, exits non-zero on FAIL
+sudo duressd verify-wipe /dev/sdb --depth full # phrase the caveat for a full-depth wipe
+```
+
+- **PASS** means no LUKS header, RAID superblock, partition table or filesystem signature remains — nothing is identifiable or mountable.
+- **FAIL** means a recoverable structure survived; re-run the wipe (or use `--depth full`). The command exits non-zero so you can gate scripts on it.
+
+> **A PASS is not proof the encrypted payload was erased.** With `--depth header` or `traces` the encrypted middle of a container is deliberately left as keyless high-entropy data (a deniability limit, not a confidentiality one — see [Security model](#security-model)). Only `--depth full` overwrites that region too; `verify-wipe` prints this caveat on every PASS.
+>
+> **This command is a quick in-place sanity check, not independent proof.** It cannot truly verify the live system disk — booted off it, the partitions are mounted and the kernel's view is cached, and after a *real* duress wipe the machine won't boot at all. For authoritative verification, boot the **verifier USB** and inspect the disk from outside: see [Verifying a real wipe](#verifying-a-real-wipe--the-authoritative-check-is-a-live-usb). It is also available from the interactive menu (`v`).
+
+---
+
 ### `duressd configure`
 
 Interactive wizard. Sets up the duress passphrase, wipe depth, and countdown. Safe to re-run — but on an **already-configured** system it first prompts for the **current** duress passphrase to authorize the change, so `configure` can't be used to silently re-key the oracle (that authorization is why re-keying goes through here or `change-passphrase`).
@@ -298,8 +318,8 @@ Confirm duress passphrase: ••••••••
 Phase 1.5 — wipe boot artifacts? [y/N]: y
 Phase 1.6 — clear hardware keys? [y/N]: n
 Phase 1.7 — clear Secure Boot keys? [y/N]: n
-Phase 2 — overwrite LUKS header regions? [y/N]: n
-Phase 3 — overwrite full block device(s)? [y/N]: n
+Phase 2 — overwrite each LUKS header region? [y/N]: n
+Phase 3 — overwrite entire parent disk(s) + fast RAID destruction? [y/N]: n
 Countdown before real wipe (0 = disabled): 5
 ```
 
@@ -691,18 +711,25 @@ Tries to clear the Secure Boot keys (db/KEK/PK). Best-effort: needs `efitools` o
 
 Skipped when Phase 3 is enabled.
 
-For each LUKS partition, writes 40 MiB of `openssl rand` output (AES-CTR via AES-NI, 5–10× faster than `/dev/urandom`) over the header region, then issues a `blkdiscard` TRIM command so the flash controller erases the cells.
+For each LUKS container, writes `openssl rand` output (AES-CTR via AES-NI, 5–10× faster than `/dev/urandom`) over the whole header region: everything before its encrypted data starts. The size is read from the container before Phase 1 erases it: typically 2 MiB for LUKS1 and 16 MiB for LUKS2, more with enlarged keyslots. If it cannot be read, 40 MiB is used.
+
+On a default LUKS2 container this is the same 16 MiB Phase 1 already overwrote, so Phase 2 adds a second pass and the TRIM. It reaches further than Phase 1 only when the header is larger than 16 MiB. It then issues a `blkdiscard` TRIM command so the flash controller erases the cells.
 
 ### Phase 3 — Full device + RAID teardown (optional)
 
-1. For each LUKS container, `lsblk -ndo PKNAME` finds the parent block device (`sda`, `nvme0n1` …)
-2. Deduplicates parent devices so a multi-partition disk is only written once
-3. Chunked `openssl rand | dd … conv=fdatasync` in 128 MiB blocks with per-chunk progress
-4. `blkdiscard` on each full device
-5. `lsblk -lnpo NAME,TYPE | awk '$2 ~ /^raid/'` → `mdadm --stop` + `wipefs` on each array
-6. Re-scan for `linux_raid_member` FSTYPE → `wipefs` on each member drive
+**RAID first (seconds per disk).** Whole RAID disks are not overwritten. Phase 1 already made the data unrecoverable; this removes the array itself:
 
-Without step 6, `mdadm --assemble --scan` can reconstruct the RAID array from raw member drives after reboot.
+1. Before Phase 1, each array's members, data offset and layout are read from the kernel.
+2. Anything stacked on the array (mounts, LVM, dm-crypt) is taken down and the array is stopped.
+3. On every member, random data goes over the start (RAID metadata plus that member's share of the LUKS header) and the last 4 MiB (label formats 0.90 and 1.0 sit at the end). If the sizes cannot be read, 40 MiB is used.
+4. The superblock is zeroed, then the disk itself is re-read. This repeats, up to 5 times, until no RAID label is left and nothing has re-assembled the array.
+5. Partition tables of every RAID disk holding LUKS are wiped last.
+
+Arrays without LUKS are dismantled the same way, and so are members of arrays that are not assembled. Other, non-LUKS partitions on a RAID disk are not overwritten.
+
+**Then the remaining disks that hold LUKS (slow).** Every sector is overwritten in 128 MiB chunks with progress, followed by `blkdiscard`. The disk holding the running system is skipped; use the boot trigger for that one.
+
+> **System installed on RAID:** an array under the running system cannot be stopped. Its RAID metadata is overwritten, but the kernel can write the label back at power-off. The data is still unrecoverable.
 
 ### Phase 4 — Power off (always)
 
@@ -755,6 +782,28 @@ For real-hardware acceptance testing (TPM, NVMe, real bootloaders, Qubes), see
 **[docs/PHYSICAL-TESTING.md](docs/PHYSICAL-TESTING.md)** — a baseline/verify kit
 that images the disk, runs the real wipe, then emits a pass/fail report.
 
+### Verifying a real wipe — the authoritative check is a live USB
+
+A wipe can only be **truly** verified from a *separate* boot environment. Running `duressd verify-wipe` on the installed system is a quick sanity check, but it cannot independently verify the system disk: while you are booted off it the partitions are mounted and the kernel's partition view is cached, and after a *real* duress wipe the machine won't boot at all. You have to inspect the quiescent disk from outside.
+
+That's what the **verifier USB** is for. It's a bootable Arch live ISO with the repo and every read-only probe baked in:
+
+```bash
+# 1. Build the verifier ISO (needs root + the `archiso` package)
+make verify-iso
+#    → out/duressd-verify-*.iso
+#    optional: SSH_PUBKEY=…  WIFI_SSID=…  WIFI_PASS=…  for hands-off access
+
+# 2. Burn it to a USB stick (pick the stick BY MODEL — this ERASES it)
+lsblk -o NAME,SIZE,MODEL,SERIAL,TRAN,RM
+sudo dd if=out/duressd-verify-*.iso of=/dev/sdX bs=4M conv=fsync oflag=direct status=progress
+
+# 3. Boot the wiped machine from the stick, then on the live env:
+duressd-verify /dev/sdX          # read-only; full-disk audit + Markdown report
+```
+
+`duressd-verify` runs `tests/physical/verify-wipe.sh` against the real disk from outside: no LUKS header, no RAID superblock, no bootable filesystem signatures, a **full-disk plaintext-marker scan** (proves `/boot` and the ESP were scrubbed), and — with a baseline from `baseline.sh` — UEFI-NVRAM and TPM checks. It exits non-zero and prints a pasteable report on FAIL. Pair it with the manual reboot check: with the wiped disk as the only boot target, the machine must fail to boot any OS.
+
 CI runs lint + unit and the loop-device integration tests on every push
 (`.github/workflows/`); the KVM end-to-end suite is opt-in.
 
@@ -787,6 +836,16 @@ LUKS2 supports up to 32 keyslots. The trick is to:
 5. If it doesn't match → the hook exits cleanly and `encrypt` proceeds as normal (fail-safe: any misconfiguration also falls through to normal unlock).
 
 No cryptsetup source changes are needed. The hook uses cryptsetup as shipped.
+
+### Which systems it works on
+
+The hook needs a busybox-based `mkinitcpio` image: `udev` and `encrypt` in `HOOKS`. On a systemd-based image (`systemd` / `sd-encrypt`) it would never run, so `install-luks-trigger` refuses and changes nothing, and `duressd status` flags an existing install as "will NOT fire". Check with:
+
+```bash
+grep -r ^HOOKS /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/
+```
+
+The login and SSH triggers do not depend on this.
 
 ### Install, wipe depth, dry-run, remove (Arch / mkinitcpio)
 
@@ -897,8 +956,8 @@ Two clarifications:
 | ~~**UEFI variable wipe**~~ | ✅ Done | Implemented in Phase 1.5 — UEFI NVRAM boot entries cleared via `efibootmgr`. |
 | ~~**TPM key eviction**~~ | ✅ Done | Implemented in Phase 1.6 (`wipe_hardware_keys=true`) — `tpm2_clear` evicts TPM-sealed FDE keys. |
 | **RAM scrub** | Hard | Write random patterns to all accessible RAM before poweroff. Mitigates cold-boot attacks. Requires a custom kernel module or early-exit userspace loop before the MMU shuts down. |
-| **Dynamic Phase 2 size** | Easy | Replace the fixed 40 MiB with each container's real header size, read from its data offset (`cryptsetup luksDump`). Typically 2 MiB for LUKS1 and 16 MiB for LUKS2, but a LUKS2 container with enlarged keyslots can exceed 40 MiB. Must be read *before* Phase 1 erases the header, with a fixed fallback if it cannot be read. |
-| **Fast RAID destruction** | Medium | Replace the full-device overwrite for RAID in Phase 3 with a short random overwrite of each RAID member, followed by a complete teardown of the array (stop it, wipe every member's superblock). Size it per member from the member's data offset (`mdadm --examine`) plus its share of the LUKS header, with 40 MiB as the fallback. Must be read *before* the array is stopped, and must cover superblocks stored at the *end* of a member (metadata 0.90 / 1.0). |
+| ~~**Dynamic Phase 2 size**~~ | ✅ Done | Phase 2 overwrites each container's real header region instead of a fixed 40 MiB. |
+| ~~**Fast RAID destruction**~~ | ✅ Done | Phase 3 destroys both ends of every RAID member and dismantles the array instead of overwriting whole RAID disks. |
 | **Multi-pass overwrite** | Easy | Option to run DoD 5220.22-M (3-pass) or Gutmann (35-pass) instead of single-pass random. Mainly useful for rotational HDDs. |
 | **NVMe Sanitize** | Easy | Issue `nvme sanitize` (crypto-erase or block-erase mode) to NVMe drives in addition to software wipe. Faster and more thorough than overwriting sectors. |
 

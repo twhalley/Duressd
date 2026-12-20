@@ -121,3 +121,69 @@ teardown() { teardown_stubs; }
     cmd_install_luks_trigger --uninstall >/dev/null 2>&1  # removes it
     [ "$(cat "$DURESSD_MKINITCPIO_CONF")" = "$orig" ]
 }
+
+# ── refuse where the hook could never fire ────────────────────────────────────
+_refused_untouched() {
+    local before; before="$(cat "$DURESSD_MKINITCPIO_CONF")"
+    run cmd_install_luks_trigger
+    assert_fail
+    assert_output_contains "REFUSING"
+    [ ! -e "$DURESSD_INITCPIO_INSTALL/duress" ]
+    [ ! -e "$DURESSD_INITCPIO_HOOKS/duress" ]
+    [ ! -e "$DURESSD_CFGDIR/config" ]
+    [ "$(cat "$DURESSD_MKINITCPIO_CONF")" = "$before" ]
+}
+
+@test "refuses a systemd / sd-encrypt initramfs and changes nothing" {
+    printf 'HOOKS=(base systemd autodetect block sd-encrypt filesystems)\n' > "$DURESSD_MKINITCPIO_CONF"
+    _refused_untouched
+    assert_output_contains "systemd-based"
+}
+
+@test "refuses when there is no encrypt hook" {
+    printf 'HOOKS=(base udev block filesystems)\n' > "$DURESSD_MKINITCPIO_CONF"
+    _refused_untouched
+    assert_output_contains "no 'encrypt' hook"
+}
+
+@test "a drop-in that switches to sd-encrypt wins over mkinitcpio.conf" {
+    mkdir "$DURESSD_MKINITCPIO_CONF.d"
+    printf 'HOOKS=(base systemd sd-encrypt filesystems)\n' > "$DURESSD_MKINITCPIO_CONF.d/x.conf"
+    _refused_untouched
+    assert_output_contains "x.conf"
+}
+
+@test "HOOKS set in a drop-in: asks for a manual edit, then accepts it" {
+    mkdir "$DURESSD_MKINITCPIO_CONF.d"
+    printf 'HOOKS=(base udev encrypt filesystems)\n' > "$DURESSD_MKINITCPIO_CONF.d/x.conf"
+    _refused_untouched
+    assert_output_contains "yourself"
+    printf 'HOOKS=(base udev duress encrypt filesystems)\n' > "$DURESSD_MKINITCPIO_CONF.d/x.conf"
+    run cmd_install_luks_trigger
+    assert_ok
+}
+
+@test "refuses when duress is listed after encrypt" {
+    printf 'HOOKS=(base udev encrypt duress filesystems)\n' > "$DURESSD_MKINITCPIO_CONF"
+    _refused_untouched
+}
+
+@test "commented-out and multi-line HOOKS are read correctly" {
+    printf '# HOOKS=(base systemd sd-encrypt)\nHOOKS=(base udev   # comment\n  duress encrypt\n  filesystems)\n' \
+        > "$DURESSD_MKINITCPIO_CONF"
+    [ "$(_mkinitcpio_hooks)" = "$DURESSD_MKINITCPIO_CONF"$'\t'"base udev duress encrypt filesystems" ]
+    run cmd_install_luks_trigger
+    assert_ok
+}
+
+@test "status: an installed boot hook that cannot fire is flagged, not 'armed'" {
+    cmd_install_luks_trigger >/dev/null 2>&1
+    export DURESSD_PAM_FILE="$DURESSD_TESTROOT/none" DURESSD_SSH_AUTHKEYS="$DURESSD_TESTROOT/none"
+    run _armed_triggers
+    assert_output_contains "armed"
+    printf 'HOOKS=(base systemd sd-encrypt)\n' > "$DURESSD_MKINITCPIO_CONF"
+    run _armed_triggers
+    assert_ok
+    assert_output_contains "will NOT fire"
+    refute_output_contains "armed"
+}

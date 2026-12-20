@@ -168,6 +168,8 @@ _cfg_stubs() {
 # ── status: armed-triggers panel + Secure Boot field ──────────────────────────
 @test "status lists installed triggers (boot/pam/ssh) from the filesystem" {
     export DURESSD_INITCPIO_INSTALL="$DURESSD_TESTROOT/initcpio"
+    export DURESSD_MKINITCPIO_CONF="$DURESSD_TESTROOT/mkinitcpio.conf"
+    printf 'HOOKS=(base udev duress encrypt)\n' > "$DURESSD_MKINITCPIO_CONF"
     mkdir -p "$DURESSD_INITCPIO_INSTALL"; : > "$DURESSD_INITCPIO_INSTALL/duress"   # boot armed
     export DURESSD_PAM_FILE="$DURESSD_TESTROOT/system-auth"
     printf 'auth optional pam_exec.so expose_authtok /usr/local/lib/duressd/pam-duress\n' > "$DURESSD_PAM_FILE"
