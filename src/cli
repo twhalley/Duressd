@@ -122,7 +122,7 @@ socket_unreachable_msg() {
 # password prompt has no place in a non-interactive trigger.
 ensure_daemon_access() {
     case "${1:-}" in
-        passgen|logs|service|install-shortcuts|-h|--help|help) return 0 ;;
+        passgen|logs|service|install-shortcuts|verify-wipe|-h|--help|help) return 0 ;;
     esac
     socket_hidden_by_perms || return 0
     if [[ "${1:-}" != trigger-remote && -t 0 && -t 2 ]] && command -v sudo >/dev/null 2>&1; then
@@ -261,6 +261,44 @@ _warn_pam_dryrun() {
     fi
 }
 
+# Echo "FILE<TAB>hook hook …" for the HOOKS array mkinitcpio will really use: the last
+# one defined across mkinitcpio.conf and its drop-ins. Read, never sourced.
+_mkinitcpio_hooks() {
+    local conf="${DURESSD_MKINITCPIO_CONF:-/etc/mkinitcpio.conf}" f cur out=""
+    for f in "$conf" "$conf.d"/*.conf; do
+        [[ -r "$f" ]] || continue
+        cur=$(awk '
+            { sub(/#.*/, "") }
+            /^[ \t]*HOOKS=/ { on=1; h=""; sub(/^[ \t]*HOOKS=/, "") }
+            on { h = h " " $0; if ($0 ~ /\)/ || $0 !~ /[^ \t]/) on=0 }
+            END { gsub(/[()"\047]/, " ", h); $0=h; $1=$1; print }' "$f")
+        [[ -n "$cur" ]] && out="$f"$'\t'"$cur"
+    done
+    printf '%s' "$out"
+}
+
+# Say why the boot trigger would not fire here, and fail. Silent success otherwise.
+# With "installed", also require our hook to be listed. The duress hook is a busybox
+# runtime hook: a systemd-based initramfs never runs those.
+_boot_hooks_problem() {
+    local line file hooks
+    line=$(_mkinitcpio_hooks)
+    [[ -n "$line" ]] || return 0              # unreadable/no HOOKS: nothing to judge
+    file=${line%%$'\t'*}; hooks=" ${line#*$'\t'} "
+    if [[ "$hooks" == *" systemd "* || "$hooks" == *" sd-encrypt "* ]]; then
+        echo "$file uses a systemd-based boot image (systemd / sd-encrypt). The duress hook never runs there."
+    elif [[ "$hooks" != *" encrypt "* ]]; then
+        echo "$file has no 'encrypt' hook, so there is no unlock prompt for the trigger to use."
+    elif [[ "$hooks" == *" duress "* && "${hooks%% encrypt *} " != *" duress "* ]]; then
+        echo "'duress' comes after 'encrypt' in $file. It must come before it."
+    elif [[ "${1:-}" == installed && "$hooks" != *" duress "* ]]; then
+        echo "'duress' is missing from HOOKS in $file."
+    else
+        return 0
+    fi
+    return 1
+}
+
 # Which duress TRIGGERS are actually installed (filesystem checks — no daemon
 # needed). Paths are env-overridable for tests. Files under /root need root to
 # read, so a non-root status shows "unknown" rather than a false "not installed".
@@ -273,10 +311,13 @@ _armed_triggers() {
         case "$1" in
             yes) printf '%s' "${GRN}armed${RST}" ;;
             no)  printf '%s' "${DIM}not installed${RST}" ;;
+            broken) printf '%s' "${RED}installed but will NOT fire${RST}" ;;
             *)   printf '%s' "${YLW}unknown (run as root)${RST}" ;;
         esac
     }
     [[ -f "$bootf" ]] && boot=yes || boot=no
+    # The hook file alone proves nothing: it only runs if the boot setup calls it.
+    [[ "$boot" == yes ]] && ! _boot_hooks_problem installed >/dev/null && boot=broken
     if   [[ -r "$pamf" ]]; then grep -qF 'pam-duress' "$pamf" 2>/dev/null && pam=yes || pam=no
     elif [[ -e "$pamf" ]]; then pam=unknown; else pam=no; fi
     if   [[ -r "$sshf" ]]; then grep -qF 'duressd trigger-remote' "$sshf" 2>/dev/null && ssh=yes || ssh=no
@@ -287,6 +328,9 @@ _armed_triggers() {
     printf '  %-30s %s\n' "Boot hook (initramfs):" "$(_tristate "$boot")" >&2
     printf '  %-30s %s\n' "PAM login:"             "$(_tristate "$pam")"  >&2
     printf '  %-30s %s\n' "SSH remote:"            "$(_tristate "$ssh")"  >&2
+    if [[ "$boot" == broken ]]; then
+        warn "Boot trigger: $(_boot_hooks_problem installed || true)"
+    fi
 }
 
 # ── status ────────────────────────────────────────────────────────────────────
@@ -466,19 +510,22 @@ cmd_configure() {
 
     local overwrite_luks_header
     overwrite_luks_header=$(yn_bool "$(ask \
-        "Phase 2 — overwrite LUKS header regions with 40 MiB of random data?  [y/N]: ")")
+        "Phase 2 — overwrite each LUKS header region with random data?        [y/N]: ")")
+    info "  Sized from each container automatically (40 MiB if it cannot be read)."
     info "  Slower but overwrites raw header bytes for forensic plausible deniability."
     echo >&2
 
     local wipe_full_device
     wipe_full_device=$(yn_bool "$(ask \
-        "Phase 3 — overwrite entire parent block device(s) + RAID teardown?   [y/N]: ")")
+        "Phase 3 — overwrite entire parent disk(s) + fast RAID destruction?   [y/N]: ")")
     if [[ "$wipe_full_device" == true ]]; then
         local _b _gib _mins
         _b=$(lsblk -bdno SIZE,TYPE 2>/dev/null | awk '$2=="disk"{s+=$1} END{print s+0}')
         _gib=$(( _b / 1024 / 1024 / 1024 ))
         _mins=$(( _b / 1024 / 1024 / 100 / 60 ))     # ~100 MB/s, conservative estimate
-        warn "Phase 3 overwrites EVERY sector of all parent disks: ~${_gib} GiB total."
+        info "RAID members are done first and take seconds: only their start and end are"
+        info "overwritten, then the array is dismantled."
+        warn "Phase 3 overwrites EVERY sector of all other parent disks: up to ~${_gib} GiB."
         warn "At ~100 MB/s that is roughly ${_mins} min — far longer on HDD/USB, and it"
         warn "likely will NOT finish under duress. luksErase (Phase 1) already makes the"
         warn "data irrecoverable; Phase 3 only adds deniability. Leave OFF unless sure."
@@ -994,6 +1041,24 @@ cmd_install_luks_trigger() {
         info "Run: duressd configure   (choose the 'custom' passphrase type)"; return 1; }
     command -v mkinitcpio >/dev/null || { bad "mkinitcpio not found (Arch initramfs only)"; return 1; }
 
+    # Refuse BEFORE changing anything if the trigger could not fire: a duress trigger
+    # that looks installed but never runs is worse than none.
+    local problem hookfile
+    if ! problem=$(_boot_hooks_problem); then
+        bad "REFUSING: $problem"
+        info "The boot trigger needs the busybox hooks 'udev' and 'encrypt'. See the README"
+        info "section 'Triggering via LUKS passphrase at boot'. Nothing was changed."
+        info "The login and SSH triggers work on this system."
+        return 1
+    fi
+    hookfile=$(_mkinitcpio_hooks); hookfile=${hookfile%%$'\t'*}
+    if ! _boot_hooks_problem installed >/dev/null \
+       && { [[ "$hookfile" != "$mkconf" ]] || ! grep -qE '^HOOKS=.*[ (]encrypt[ )]' "$mkconf"; }; then
+        bad "REFUSING: cannot edit the HOOKS line in ${hookfile:-$mkconf} automatically."
+        info "Add 'duress' just before 'encrypt' in that file yourself, then re-run this command."
+        return 1
+    fi
+
     # Record the chosen depth in the config so the build hook bakes it into the
     # initramfs (add or replace the line). Do this BEFORE mkinitcpio runs below.
     local cfgfile="$cfgdir/config"
@@ -1020,15 +1085,11 @@ cmd_install_luks_trigger() {
     good "Installed initramfs hooks (build: $instdir/duress, runtime: $hookdir/duress)"
 
     # Add 'duress' immediately before 'encrypt' in HOOKS (idempotent).
-    if grep -qE '^HOOKS=.*[ (]encrypt[ )]' "$mkconf"; then
-        if grep -qE '^HOOKS=.*[ (]duress[ )]' "$mkconf"; then
-            info "'duress' already present in $mkconf HOOKS"
-        else
-            sed -i -E 's/^(HOOKS=.*[ (])encrypt([ )])/\1duress encrypt\2/' "$mkconf"
-            good "Added 'duress' before 'encrypt' in $mkconf"
-        fi
+    if _boot_hooks_problem installed >/dev/null; then
+        info "'duress' already present in ${hookfile:-$mkconf} HOOKS"
     else
-        warn "No 'encrypt' hook found in $mkconf — add 'duress' manually before your crypt hook."
+        sed -i -E 's/^(HOOKS=.*[ (])encrypt([ )])/\1duress encrypt\2/' "$mkconf"
+        good "Added 'duress' before 'encrypt' in $mkconf"
     fi
 
     if [[ -z "${DURESSD_NO_MKINITCPIO:-}" ]]; then
@@ -1243,6 +1304,204 @@ cmd_verify() {
     fi
     echo >&2
     return $rc
+}
+
+# ── verify wipe (post-wipe audit) ─────────────────────────────────────────────
+# Read-only forensic check of a device AFTER a wipe: does any recoverable
+# structure survive? Touches NOTHING — every probe is read-only — so it is safe
+# to run on real hardware, including the live system disk. Point it at a disk you
+# have already wiped (e.g. a USB stick the boot/SSH trigger erased) to confirm
+# the wipe engine actually did its job.
+#
+# It answers one question: "can a tool still identify anything on this device?"
+# PASS means no LUKS header, no RAID superblock, no partition table and no
+# filesystem signature remain anywhere on the device or its children. It does
+# NOT prove the encrypted payload region was overwritten — with --depth header
+# or traces that region is left as keyless high-entropy data on purpose (a
+# deniability limit, documented), so the caveat is printed every time.
+
+# _vw_region_bytes DEV SKIP LEN → "zero" if the LEN bytes at byte-offset SKIP are
+# all NUL, else "data". Read-only. Any read error is reported as "unknown".
+_vw_region_bytes() {
+    local dev="$1" skip="$2" len="$3" nz
+    nz=$(dd if="$dev" bs=1M iflag=skip_bytes,count_bytes skip="$skip" count="$len" \
+            2>/dev/null | tr -d '\0' | wc -c) || { echo unknown; return; }
+    [[ "$nz" -eq 0 ]] && echo zero || echo data
+}
+
+cmd_verify_wipe() {
+    local dev="" json=false depth=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json)       json=true ;;
+            --depth)      depth="${2:-}"; shift ;;
+            --depth=*)    depth="${1#*=}" ;;
+            -h|--help)
+                echo "Usage: duressd verify-wipe <device> [--depth header|traces|full] [--json]" >&2
+                return 0 ;;
+            -*)           bad "Unknown option: $1"; return 2 ;;
+            *)            dev="$1" ;;
+        esac
+        shift
+    done
+
+    if [[ -z "$dev" ]]; then
+        bad "Usage: duressd verify-wipe <device>   (e.g. duressd verify-wipe /dev/sdb)"
+        return 2
+    fi
+    if [[ ! -e "$dev" ]]; then
+        bad "No such device: $dev"
+        return 2
+    fi
+
+    # Reading raw bytes off a block device needs root; a regular file (the test
+    # path) does not. Elevate only when we must, and only when a terminal can
+    # answer a sudo prompt.
+    if [[ -b "$dev" && $EUID -ne 0 ]]; then
+        if [[ -t 0 && -t 2 ]] && command -v sudo >/dev/null 2>&1; then
+            info "verify-wipe needs root to read the raw device — re-running with sudo…"
+            exec sudo -- "$0" verify-wipe ${depth:+--depth "$depth"} ${json:+--json} "$dev"
+        fi
+        bad "verify-wipe needs root to read $dev — run it with sudo"
+        return 1
+    fi
+
+    # Findings accumulate as "status\tcheck\tdetail" lines; fails drive the verdict.
+    local findings="" fails=0
+    _vw_add() { findings+="${1}"$'\t'"${2}"$'\t'"${3}"$'\n'; [[ "$1" == fail ]] && ((fails++)) || true; }
+
+    # 1. Low-level signature probe (partition table, filesystem, LUKS, RAID).
+    local bk pttype="" fstype="" usage=""
+    bk=$(blkid -p -o export "$dev" 2>/dev/null || true)
+    while IFS='=' read -r k v; do
+        case "$k" in
+            PTTYPE) pttype="$v" ;;
+            TYPE)   fstype="$v" ;;
+            USAGE)  usage="$v" ;;
+        esac
+    done <<<"$bk"
+
+    if [[ -n "$pttype" ]]; then
+        _vw_add fail "partition table" "a $pttype partition table is still present"
+    else
+        _vw_add ok "partition table" "no partition table found"
+    fi
+
+    case "$fstype" in
+        "")                _vw_add ok "filesystem signature" "no filesystem signature found" ;;
+        crypto_LUKS)       _vw_add fail "filesystem signature" "a LUKS signature is still present (crypto_LUKS)" ;;
+        linux_raid_member) _vw_add fail "filesystem signature" "a RAID member signature is still present (linux_raid_member)" ;;
+        *)                 _vw_add fail "filesystem signature" "a $fstype signature is still present${usage:+ ($usage)}" ;;
+    esac
+
+    # 2. LUKS header — cryptsetup is authoritative for both LUKS1 and LUKS2.
+    if command -v cryptsetup >/dev/null 2>&1; then
+        if cryptsetup isLuks "$dev" 2>/dev/null; then
+            _vw_add fail "LUKS header" "cryptsetup still recognises a LUKS header"
+        else
+            _vw_add ok "LUKS header" "cryptsetup finds no LUKS header"
+        fi
+    else
+        _vw_add warn "LUKS header" "cryptsetup not installed — LUKS check skipped"
+    fi
+
+    # 3. RAID superblock — mdadm --examine succeeds only if a superblock survives.
+    if command -v mdadm >/dev/null 2>&1; then
+        if mdadm --examine "$dev" >/dev/null 2>&1; then
+            _vw_add fail "RAID superblock" "mdadm still finds a RAID superblock"
+        else
+            _vw_add ok "RAID superblock" "mdadm finds no RAID superblock"
+        fi
+    else
+        _vw_add warn "RAID superblock" "mdadm not installed — RAID check skipped"
+    fi
+
+    # 4. Child block devices — if any partition still enumerates, the table
+    #    survived; probe each. (Block devices only; skipped for a regular file.)
+    if [[ -b "$dev" ]]; then
+        local base child kids
+        base=$(basename "$dev")
+        kids=$(lsblk -ln -o NAME "$dev" 2>/dev/null | grep -vx "$base" || true)
+        if [[ -n "$kids" ]]; then
+            _vw_add fail "child devices" "partitions still present: $(echo "$kids" | tr '\n' ' ')"
+            while read -r child; do
+                [[ -z "$child" ]] && continue
+                if blkid -p "/dev/$child" >/dev/null 2>&1; then
+                    _vw_add fail "child signature" "/dev/$child still carries a signature"
+                fi
+            done <<<"$kids"
+        else
+            _vw_add ok "child devices" "no partitions enumerate on this device"
+        fi
+    fi
+
+    # 5. Header/tail byte readout (informational). Metadata lives in the first
+    #    and last few MiB (LUKS header, GPT primary+backup, RAID 1.0/1.2 tail
+    #    superblock). Non-zero here is EXPECTED after a random overwrite and is
+    #    never a failure; the signature checks above decide the verdict.
+    local size="" headb tailb mib=$((4*1024*1024))
+    if [[ -b "$dev" ]]; then
+        size=$(blockdev --getsize64 "$dev" 2>/dev/null || true)
+    else
+        size=$(stat -c %s "$dev" 2>/dev/null || true)
+    fi
+    headb=$(_vw_region_bytes "$dev" 0 "$mib")
+    if [[ -n "$size" && "$size" -gt $((2*mib)) ]]; then
+        tailb=$(_vw_region_bytes "$dev" $((size - mib)) "$mib")
+    else
+        tailb="$headb"
+    fi
+    _vw_add info "header region" "first 4 MiB: ${headb}; last 4 MiB: ${tailb} (non-zero is normal after an overwrite)"
+
+    # ── render ────────────────────────────────────────────────────────────────
+    if $json; then
+        local verdict=pass; (( fails > 0 )) && verdict=fail
+        printf '{"device":%s,"verdict":"%s","findings":[' "\"$dev\"" "$verdict"
+        local first=1 st ck dt
+        while IFS=$'\t' read -r st ck dt; do
+            [[ -z "$st" ]] && continue
+            [[ $first -eq 1 ]] || printf ','
+            first=0
+            dt=${dt//\\/\\\\}; dt=${dt//\"/\\\"}
+            printf '{"check":"%s","status":"%s","detail":"%s"}' "$ck" "$st" "$dt"
+        done <<<"$findings"
+        printf ']}\n'
+        (( fails > 0 )) && return 1 || return 0
+    fi
+
+    section "Verify Wipe — $dev"
+    info "Read-only audit. This command never writes to the device."
+    echo >&2
+    local st ck dt
+    while IFS=$'\t' read -r st ck dt; do
+        [[ -z "$st" ]] && continue
+        case "$st" in
+            ok)   printf '  %s✔%s  %-22s %s%s%s\n' "$GRN" "$RST" "$ck" "$DIM" "$dt" "$RST" >&2 ;;
+            fail) printf '  %s✘%s  %-22s %s%s%s\n' "$RED" "$RST" "$ck" "$RED" "$dt" "$RST" >&2 ;;
+            warn) printf '  %s⚠%s  %-22s %s%s%s\n' "$YLW" "$RST" "$ck" "$DIM" "$dt" "$RST" >&2 ;;
+            info) printf '  %s·%s  %-22s %s%s%s\n' "$DIM" "$RST" "$ck" "$DIM" "$dt" "$RST" >&2 ;;
+        esac
+    done <<<"$findings"
+    echo >&2
+
+    if (( fails > 0 )); then
+        bad "FAIL — $fails recoverable structure(s) remain on $dev"
+        info "The wipe did not fully clear this device. Re-run the wipe, or use --depth full."
+        echo >&2
+        return 1
+    fi
+
+    good "PASS — no LUKS header, RAID superblock, partition table or filesystem signature remains"
+    case "$depth" in
+        full)
+            info "Depth was 'full': the payload region was overwritten too — nothing identifiable or recoverable." ;;
+        header|traces|"")
+            warn "A PASS means nothing is identifiable. It does NOT prove the encrypted payload"
+            info "region was overwritten — with --depth header/traces that region is left as"
+            info "keyless high-entropy data on purpose. Use --depth full to erase it too." ;;
+    esac
+    echo >&2
+    return 0
 }
 
 # Map missing-tool binary names to their Arch + Debian packages and print
@@ -1586,6 +1845,7 @@ cmd_menu() {
         echo -e "  ${DIM}── Actions ──────────────────────────────────${RST}" >&2
         echo -e "  ${CYN}9${RST}  Verify passphrase" >&2
         echo -e "  ${CYN}0${RST}  Wipe unused space" >&2
+        echo -e "  ${CYN}v${RST}  Verify a wiped disk  ${DIM}(read-only audit)${RST}" >&2
         echo -e "  ${DIM}── Triggers ─────────────────────────────────${RST}" >&2
         echo -e "  ${CYN}i${RST}  Install / remove triggers  ${DIM}(boot, login, SSH)${RST}" >&2
         echo -e "  ${DIM}── Shortcuts ────────────────────────────────${RST}" >&2
@@ -1610,6 +1870,10 @@ cmd_menu() {
             8) cmd_passgen ;;
             9) cmd_verify ;;
             0) cmd_wipe_unused ;;
+            v|V)
+                local vdev
+                vdev=$(ask "Device to audit (e.g. /dev/sdb): ")
+                if [[ -n "$vdev" ]]; then cmd_verify_wipe "$vdev"; else bad "No device given."; fi ;;
             i|I) cmd_menu_triggers ;;
             d|D)
                 # The menu runs under sudo; the launchers belong on the desktop
@@ -1640,6 +1904,7 @@ ${BLD}Diagnostics:${RST}
   ${CYN}scan${RST}                    List every LUKS container on this system
   ${CYN}logs [N]${RST}                Show last N (default 50) journal lines for the service
   ${CYN}verify${RST}                  Test passphrase works without wiping
+  ${CYN}verify-wipe <device>${RST}    ${GRN}Read-only audit of a wiped disk — PASS/FAIL, touches nothing${RST}; ${DIM}--depth, --json${RST}
 
 ${BLD}Configuration:${RST}
   ${CYN}configure${RST}               Set up duress passphrase and wipe options
@@ -1688,6 +1953,7 @@ else
         status)               cmd_status ;;
         health)               cmd_health ;;
         verify)               cmd_verify ;;
+        verify-wipe)          shift; cmd_verify_wipe "$@" ;;
         configure)            cmd_configure ;;
         change-passphrase)    cmd_change_passphrase ;;
         unconfigure)          cmd_unconfigure ;;

@@ -25,7 +25,14 @@ int_teardown() {
         [[ -n "$d" ]] || continue
         losetup -d "$d" 2>/dev/null || true
     done
-    [[ -n "${INT_WORKDIR:-}" ]] && rm -rf "$INT_WORKDIR"
+    # new_loop runs in a subshell, so what it adds to INT_LOOPS is lost: also detach
+    # every loop backed by this run's workdir, or each test leaks its devices.
+    if [[ -n "${INT_WORKDIR:-}" ]]; then
+        while read -r d; do
+            losetup -d "$d" 2>/dev/null || true
+        done < <(losetup -ln -O NAME,BACK-FILE 2>/dev/null | awk -v w="$INT_WORKDIR/" 'index($2, w) == 1 { print $1 }')
+        rm -rf "$INT_WORKDIR"
+    fi
 }
 
 # new_loop <size_MiB> [--partscan]  → echoes the loop device path.

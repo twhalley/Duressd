@@ -80,9 +80,37 @@ case "$name" in
     [[ "${args[0]:-}" == is-active ]] && exit "${STUB_SYSTEMCTL_ISACTIVE_RC:-0}"
     exit 0 ;;
 
-  dd) cat >/dev/null 2>&1; exit 0 ;;
+  dd)
+    # Reads of a regular file (verify-wipe's byte probe, if=… with no of=) run
+    # the real dd so fixtures classify honestly. Everything else — writes, and
+    # any read of a block/char device — is drained and faked, so no test ever
+    # writes to a real device.
+    infile=""; outfile=""
+    for a in "${args[@]}"; do
+      case "$a" in if=*) infile="${a#if=}" ;; of=*) outfile="${a#of=}" ;; esac
+    done
+    if [[ -n "$infile" && -f "$infile" && -r "$infile" && -z "$outfile" ]]; then
+      exec /usr/bin/dd "$@" 2>/dev/null
+    fi
+    cat >/dev/null 2>&1; exit 0 ;;
 
-  wipefs|blkdiscard|mdadm|shred|umount|sync|blockdev|partprobe|sfdisk)
+  blkid)
+    # Low-level probe (-p). The device is the last argument. Emit a per-device
+    # export blob (STUB_BLKID_<dev>) or the shared STUB_BLKID; exit 2 when there
+    # is nothing to report, matching real blkid's "no signature" exit code.
+    dev="$(_last)"
+    var="STUB_BLKID_$(printf '%s' "$dev" | tr -c 'A-Za-z0-9' '_')"
+    out="${!var:-${STUB_BLKID:-}}"
+    if [[ -n "$out" ]]; then printf '%s\n' "$out"; exit 0; else exit 2; fi ;;
+
+  mdadm)
+    # --examine succeeds only for a device carrying a superblock.
+    if _has --examine; then
+      _in_list "$(_last)" "${STUB_RAID_DEVICES:-}" && exit 0 || exit 1
+    fi
+    exit 0 ;;
+
+  wipefs|blkdiscard|shred|umount|sync|blockdev|partprobe|sfdisk)
     exit 0 ;;
 
   *) exit 0 ;;

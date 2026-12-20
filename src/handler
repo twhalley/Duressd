@@ -264,6 +264,117 @@ rand_write() {
              iflag=fullblock conv=fdatasync 2>/dev/null || true
 }
 
+# Byte-exact variant, for regions whose real size was measured. Same "always 0" rule.
+rand_write_bytes() {
+    local dest="$1" offset="$2" bytes="$3"
+    (( bytes > 0 )) || return 0
+    openssl rand "$bytes" 2>/dev/null \
+        | dd of="$dest" bs=4M oflag=seek_bytes seek="$offset" \
+             iflag=fullblock conv=fdatasync 2>/dev/null || true
+}
+
+# ── dynamic sizing (measured BEFORE Phase 1 destroys the metadata) ────────────
+MIB=1048576
+FALLBACK_BYTES=$(( 40 * MIB ))      # used whenever a real size cannot be read
+declare -gA LUKS_HDR=()             # LUKS device → header bytes (start of its data)
+declare -ga RAID_ARRAYS=()          # in-scope md arrays, as found
+declare -gA RAID_HEAD=() RAID_TAIL=()   # array member → bytes to overwrite at each end
+
+# Echo where a LUKS container's encrypted data starts, i.e. the size of its header +
+# keyslots. Empty when unreadable. Capped: a LUKS2 header tops out near 136 MiB, so
+# a larger offset is alignment padding, not key material.
+_luks_header_bytes() {
+    local n
+    n=$(cryptsetup luksDump "$1" 2>/dev/null | awk '
+        /^Payload offset:/           { print $3 * 512; exit }   # LUKS1, in sectors
+        /^Data segments:/            { seg = 1; next }          # LUKS2, in bytes
+        seg && $1 == "offset:"       { print $2; exit }') || true
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )) || return 0
+    (( n > 256 * MIB )) && n=$(( 256 * MIB ))
+    printf '%s' "$n"
+}
+
+measure_luks_headers() {
+    local dev n
+    LUKS_HDR=()
+    for dev in "$@"; do
+        n=$(_luks_header_bytes "$dev")
+        if [[ -n "$n" ]]; then LUKS_HDR["$dev"]=$n; fi
+    done
+}
+
+_sysblk() { printf '%s' "${DURESSD_SYS_BLOCK:-/sys/class/block}/${1##*/}"; }
+_sysval() { cat "$1" 2>/dev/null || true; }
+
+# Bytes of a header at the start of an array that land on EACH member, given the
+# array's geometry. RAID1/linear (or unreadable geometry): all of it.
+_raid_share() {
+    local md="$1" hdr="$2" level disks chunk copies layout per_row
+    level=$(_sysval "$md/level"); disks=$(_sysval "$md/raid_disks")
+    chunk=$(_sysval "$md/chunk_size"); layout=$(_sysval "$md/layout")
+    if ! [[ "$disks" =~ ^[1-9][0-9]*$ && "$chunk" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s' "$hdr"; return 0
+    fi
+    case "$level" in
+        raid0)       per_row=$(( disks * chunk )) ;;
+        raid4|raid5) per_row=$(( (disks - 1) * chunk )) ;;
+        raid6)       per_row=$(( (disks - 2) * chunk )) ;;
+        raid10)
+            copies=2
+            [[ "$layout" =~ ^[0-9]+$ ]] && copies=$(( (layout & 255) * ((layout >> 8) & 255) ))
+            (( copies > 0 )) || copies=2
+            per_row=$(( disks * chunk / copies )) ;;
+        *)           per_row=0 ;;
+    esac
+    if (( per_row > 0 )); then
+        printf '%s' $(( (hdr + per_row - 1) / per_row * chunk ))
+    else
+        printf '%s' "$hdr"
+    fi
+}
+
+# Record every in-scope array, its members, and how much of each member to overwrite:
+#   head = member's data offset (superblock + bitmap) + its share of the LUKS header
+#   tail = last 4 MiB (superblock formats 0.90 and 1.0 live at the END of a member)
+# Everything comes from sysfs, so no text parsing and no stale udev cache. An array
+# under the RUNNING root gets only its metadata hit, never live data.
+snapshot_raid() {
+    local root_src root_chain="" array type md m name off hdr head tail live ver
+    RAID_ARRAYS=(); RAID_HEAD=(); RAID_TAIL=()
+    root_src=$(findmnt -n -o SOURCE / 2>/dev/null | head -1); root_src=${root_src%%[*}
+    [[ -n "$root_src" ]] && root_chain=$(lsblk -nrspo NAME "$root_src" 2>/dev/null || true)
+
+    while read -r array type; do
+        [[ "$type" =~ ^raid ]] && _is_block "$array" && _in_scope "$array" || continue
+        # lsblk -l repeats an array once per member.
+        [[ " ${RAID_ARRAYS[*]-} " == *" $array "* ]] && continue
+        RAID_ARRAYS+=("$array")
+        live=0; grep -qxF "$array" <<<"$root_chain" && live=1
+        md="$(_sysblk "$array")/md"
+        ver=$(_sysval "$md/metadata_version")
+        hdr="${LUKS_HDR[$array]:-}"
+        for m in "$(_sysblk "$array")"/slaves/*; do
+            [[ -e "$m" ]] || continue
+            name=${m##*/}; m="/dev/$name"
+            _is_block "$m" && _in_scope "$m" || continue
+            off=$(_sysval "$md/dev-$name/offset")          # 512-byte sectors
+            if [[ "$off" =~ ^[0-9]+$ ]]; then
+                head=$(( off * 512 ))
+                if   [[ -n "$hdr" ]]; then head=$(( head + $(_raid_share "$md" "$hdr") ))
+                elif (( ! live ));    then head=$(( head + FALLBACK_BYTES )); fi
+            elif (( live )); then head=65536
+            else head=$FALLBACK_BYTES; fi
+            (( head > 1024 * MIB )) && head=$(( 1024 * MIB ))
+            tail=$(( 4 * MIB ))
+            if (( live )); then
+                case "$ver" in 0.90|1.0) tail=131072 ;; *) tail=0 ;; esac
+            fi
+            RAID_HEAD["$m"]=$head; RAID_TAIL["$m"]=$tail
+        done
+    done < <(lsblk -lnpo NAME,TYPE 2>/dev/null)
+    return 0
+}
+
 # ── wipe phases ───────────────────────────────────────────────────────────────
 
 # Phase 1 — always.
@@ -313,29 +424,149 @@ phase1_crypto_destruction() {
 }
 
 # Phase 2 — optional (OVERWRITE_LUKS_HEADER=true, skipped if phase 3 runs).
-# Writes 40 MiB of crypto-random over the start of each LUKS partition.
+# Writes crypto-random over each LUKS container's whole header region, sized from
+# the container itself (see measure_luks_headers); 40 MiB if it could not be read.
 # Belt-and-suspenders against partial luksErase + plausible deniability.
 phase2_overwrite_headers() {
     local -a luks_devs=("$@")
-    local total=${#luks_devs[@]} i=0
+    local total=${#luks_devs[@]} i=0 bytes size
 
     for dev in "${luks_devs[@]}"; do
+        bytes=${LUKS_HDR[$dev]:-$FALLBACK_BYTES}
+        size="$(( (bytes + MIB - 1) / MIB )) MiB"
+        [[ -n "${LUKS_HDR[$dev]:-}" ]] || size+=" (header size unreadable, using the default)"
         (( ++i ))   # pre-increment: never returns 1 (would abort under set -e)
         prog $(( 51 + i / (total > 0 ? total : 1) )) \
-            "Phase 2 [$i/$total] — 40 MiB random overwrite: $dev"
-        drun "overwrite first 40 MiB with random data + blkdiscard: $dev"
-        mutate rand_write "$dev" 0 10
+            "Phase 2 [$i/$total] — $size random overwrite: $dev"
+        drun "overwrite first $size with random data + blkdiscard: $dev"
+        mutate rand_write_bytes "$dev" 0 "$bytes"
         mutate blkdiscard "$dev" 2>/dev/null || true
     done
 }
 
+# True if the device carries a RAID superblock. lsblk answers from the udev cache,
+# which can lag behind the disk, so also read the disk itself (blkid -p). Trusting
+# only the cache used to skip members and leave their superblock behind.
+_has_raid_label() {
+    [[ "$(lsblk -ndo FSTYPE "$1" 2>/dev/null || true)" == linux_raid_member ]] && return 0
+    [[ "$(blkid -p -o value -s TYPE "$1" 2>/dev/null || true)" == *linux_raid_member* ]]
+}
+
+# Take down whatever is stacked on an array (LVM, dm-crypt, mounts), topmost first;
+# `mdadm --stop` refuses while anything holds it. Never touches the running root.
+_release_array() {
+    local array="$1" name mp
+    local root_src root_chain
+    root_src=$(findmnt -n -o SOURCE / 2>/dev/null | head -1); root_src=${root_src%%[*}
+    root_chain=$(lsblk -nrspo NAME "${root_src:-/nonexistent}" 2>/dev/null || true)
+    grep -qxF "$array" <<<"$root_chain" && return 0
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        while IFS= read -r mp; do
+            [[ -n "$mp" && "$mp" != / ]] || continue
+            umount "$mp" 2>/dev/null || umount --lazy "$mp" 2>/dev/null || true
+        done < <(findmnt -rn -o TARGET --source "$name" 2>/dev/null)
+        [[ "$name" == /dev/mapper/* ]] && { dmsetup remove --force "${name##*/}" 2>/dev/null || true; }
+    done < <(lsblk -nrpo NAME "$array" 2>/dev/null | tac)
+    return 0
+}
+
+_stop_array() {
+    mdadm --stop "$1" 2>/dev/null && return 0
+    # No mdadm, or it refused: ask the kernel directly.
+    { echo clear > "$(_sysblk "$1")/md/array_state"; } 2>/dev/null || true
+}
+
+# Overwrite both ends of a member, then clear any label. $2 caps the head on a retry,
+# when only a superblock written back by udev/md is left to remove.
+_destroy_raid_member() {
+    local m="$1" cap="${2:-0}" head tail size
+    head=${RAID_HEAD[$m]:-$FALLBACK_BYTES}; tail=${RAID_TAIL[$m]:-$(( 4 * MIB ))}
+    (( cap > 0 && head > cap )) && head=$cap
+    drun "overwrite the first $(( (head + MIB - 1) / MIB )) MiB + the end, and zero the RAID superblock: $m"
+    (( DRYRUN )) && return 0
+    rand_write_bytes "$m" 0 "$head"
+    size=$(_dev_bytes "$m")
+    if (( tail > 0 && size > tail )); then rand_write_bytes "$m" $(( size - tail )) "$tail"; fi
+    mdadm --zero-superblock "$m" 2>/dev/null || true
+    wipefs -a "$m"               2>/dev/null || true
+}
+
+# Fast RAID destruction: stop every in-scope array and destroy each member's RAID
+# metadata and LUKS header area, instead of overwriting whole disks. The data itself
+# is already unrecoverable (Phase 1).
+#
+# `mdadm --stop` emits uevents that can make udev re-assemble the array (`mdadm -I`)
+# before its members are wiped, possibly under another name or half-assembled. So
+# each pass re-reads the members from disk and stops whatever holds them, until no
+# label and no holder is left.
+raid_fast_teardown() {
+    local attempt cap=0 a m h name type known left
+    local -a arrays members
+    (( ${#RAID_ARRAYS[@]} )) || snapshot_raid     # normally taken before Phase 1
+    prog 53 "Phase 3 — dismantling RAID arrays"
+    for attempt in 1 2 3 4 5; do
+        # Members: those recorded up front, plus anything else carrying a label
+        # (unassembled arrays, spares, failed disks).
+        members=(); known=" "
+        if (( attempt == 1 )); then
+            for m in ${RAID_HEAD[@]+"${!RAID_HEAD[@]}"}; do members+=("$m"); known+="$m "; done
+        fi
+        while IFS= read -r m; do
+            [[ -n "$m" && "$known" != *" $m "* ]] || continue
+            known+="$m "
+            _is_block "$m" && _in_scope "$m" && _has_raid_label "$m" && members+=("$m")
+        done < <(lsblk -lnpo NAME 2>/dev/null)
+
+        # Arrays: active ones, plus any md device holding a recorded member.
+        arrays=()
+        while read -r a type; do
+            [[ "$type" =~ ^raid ]] && _is_block "$a" && _in_scope "$a" || continue
+            [[ " ${arrays[*]-} " == *" $a "* ]] || arrays+=("$a")
+        done < <(lsblk -lnpo NAME,TYPE 2>/dev/null)
+        for m in ${RAID_HEAD[@]+"${!RAID_HEAD[@]}"} ${members[@]+"${members[@]}"}; do
+            for h in "$(_sysblk "$m")"/holders/md*; do
+                [[ -e "$h" ]] || continue
+                name="/dev/${h##*/}"
+                [[ " ${arrays[*]-} " == *" $name "* ]] || arrays+=("$name")
+            done
+        done
+
+        if (( ${#arrays[@]} == 0 && ${#members[@]} == 0 )); then
+            (( attempt == 1 )) && dnote "no RAID arrays or members found"
+            return 0
+        fi
+
+        for a in ${arrays[@]+"${arrays[@]}"}; do
+            drun "stop RAID array: $a"
+            mutate _release_array "$a"
+            mutate _stop_array "$a"
+        done
+        for m in ${members[@]+"${members[@]}"}; do
+            prog 54 "Phase 3 — RAID member: $m"
+            _destroy_raid_member "$m" "$cap"
+        done
+        (( DRYRUN )) && return 0      # a single pass produces the full plan preview
+        cap=$(( 4 * MIB ))
+        # Let udev react to the writes BEFORE the next pass checks the result.
+        udevadm settle --timeout=5 2>/dev/null || true
+    done
+
+    left=""
+    for m in ${members[@]+"${members[@]}"}; do _has_raid_label "$m" && left+=" $m"; done
+    [[ -z "$left" ]] || prog 54 "Phase 3 — WARNING: RAID label still present (array in use):$left"
+    return 0
+}
+
 # Phase 3 — optional (WIPE_FULL_DEVICE=true).
-# Overwrites every byte of the parent block device(s) with crypto-random, then
-# stops any software RAID arrays and wipes RAID member superblocks so the array
-# cannot be reassembled from the raw drives after reboot.
+# RAID first (seconds), then overwrites every byte of the remaining parent block
+# device(s) with crypto-random (hours). Disks that hold LUKS only through RAID are
+# not passed in: the fast teardown replaces the full overwrite for them.
 phase3_wipe_full_devices() {
     local -a parent_devs=("$@")
     local total=${#parent_devs[@]} i=0
+
+    raid_fast_teardown
 
     # Whole disk backing the RUNNING root ("/"). An in-place full overwrite of the
     # live-root disk saturates its (often slow, shared) media and starves /'s I/O,
@@ -349,6 +580,7 @@ phase3_wipe_full_devices() {
     [[ -n "$_rsrc" ]] && _root_disk=$(_disk_of "$_rsrc")
 
     for dev in "${parent_devs[@]}"; do
+        [[ " ${RAID_ARRAYS[*]-} " == *" $dev "* ]] && continue   # just dismantled
         _is_block "$dev" || continue
         (( ++i ))   # pre-increment: never returns 1 (would abort under set -e)
 
@@ -381,47 +613,6 @@ phase3_wipe_full_devices() {
             done
             blkdiscard "$dev" 2>/dev/null || true
         fi
-    done
-
-    # Dismantle software RAID so the array cannot be reassembled after a reboot.
-    # Two subtleties this handles:
-    #   • `lsblk -lnpo NAME,TYPE` is TWO space-separated columns — parse with the
-    #     default IFS, NOT `IFS=` (which would swallow the whole line into $array
-    #     and leave $type empty, so the stop below would never fire).
-    #   • `mdadm --stop` emits change uevents that can trigger udev incremental
-    #     assembly (`mdadm -I`) and resurrect the array before its members are
-    #     wiped. So stop the arrays AND zero the member superblocks, then retry
-    #     until no in-scope member still advertises a RAID superblock.
-    prog 92 "Phase 3 — dismantling RAID arrays"
-    local _attempt array member type fstype _left
-    for _attempt in 1 2 3 4 5; do
-        # Stop every active in-scope RAID array.
-        while IFS=$' \t' read -r array type; do
-            [[ "$type" =~ ^raid ]] && _is_block "$array" || continue
-            _in_scope "$array" || continue
-            drun "stop RAID array + wipe its signatures: $array"
-            mutate mdadm --stop "$array" 2>/dev/null || true
-            mutate wipefs -a "$array"    2>/dev/null || true
-        done < <(lsblk -lnpo NAME,TYPE 2>/dev/null)
-
-        # Zero the member superblocks — `mdadm --zero-superblock` is the
-        # authoritative anti-reassembly step; fall back to wipefs if mdadm is
-        # absent. `--assemble --scan` cannot rebuild the array afterwards.
-        _left=0
-        while IFS= read -r member; do
-            _is_block "$member" || continue
-            _in_scope "$member" || continue
-            fstype=$(lsblk -ndo FSTYPE "$member" 2>/dev/null || true)
-            [[ "$fstype" == "linux_raid_member" ]] || continue
-            drun "zero RAID member superblock: $member"
-            mutate mdadm --zero-superblock "$member" 2>/dev/null || true
-            mutate wipefs -a "$member" 2>/dev/null || true
-            [[ "$(lsblk -ndo FSTYPE "$member" 2>/dev/null || true)" == "linux_raid_member" ]] && _left=1
-        done < <(lsblk -lnpo NAME 2>/dev/null)
-
-        (( DRYRUN )) && break     # a single pass produces the full plan preview
-        (( _left )) || break      # no member still carries a superblock — done
-        udevadm settle 2>/dev/null || true
     done
 }
 
@@ -791,12 +982,27 @@ wipe_real() {
 
     # Collect unique parent block devices — needed by the full-device wipe and
     # by the boot-artifact wipe (MBR/gap overwrite).
-    local -a parent_devs=()
+    #   parent_devs — every disk holding LUKS (partition tables, final flush)
+    #   full_devs   — the ones Phase 3 overwrites completely
+    #   raid_disks  — disks holding LUKS through RAID; Phase 3 uses the fast teardown
+    local -a parent_devs=() full_devs=() raid_disks=()
     if [[ "${WIPE_FULL_DEVICE:-false}" == true ]] \
     || [[ "${WIPE_BOOT_ARTIFACTS:-false}" == true ]]; then
-        declare -A _seen=()
+        declare -A _seen=() _seen_full=()
+        local _n _t _chain
         for dev in "${luks_devs[@]}"; do
             local parent
+            # LUKS on RAID: take EVERY member disk, not just the first one.
+            _chain=$(lsblk -nrso NAME,TYPE "$dev" 2>/dev/null || true)
+            if grep -qE ' raid[0-9a-z]*$' <<<"$_chain"; then
+                while read -r _n _t; do
+                    [[ "$_t" == disk ]] && _is_block "/dev/$_n" || continue
+                    [[ -z "${_seen[/dev/$_n]:-}" ]] || continue
+                    _seen["/dev/$_n"]=1
+                    parent_devs+=("/dev/$_n"); raid_disks+=("/dev/$_n")
+                done <<<"$_chain"
+                continue
+            fi
             # _disk_of walks the child→parent tree, so it resolves the whole disk
             # even for LUKS on LVM / dm-crypt / RAID, where `lsblk -ndo PKNAME` is
             # EMPTY and would silently drop the disk from phase3/boot/table wipes.
@@ -809,13 +1015,16 @@ wipe_real() {
                 local _pk; _pk=$(lsblk -ndo PKNAME "$dev" 2>/dev/null || true)
                 [[ -n "$_pk" ]] && parent="/dev/$_pk"
             fi
-            if [[ -n "$parent" ]] && [[ "$parent" != "$dev" ]] \
-               && [[ -z "${_seen[$parent]:-}" ]]; then
-                _seen["$parent"]=1
-                _is_block "$parent" && parent_devs+=("$parent")
+            if [[ -n "$parent" ]] && [[ "$parent" != "$dev" ]] && _is_block "$parent"; then
+                if [[ -z "${_seen[$parent]:-}" ]]; then
+                    _seen["$parent"]=1; parent_devs+=("$parent")
+                fi
+                if [[ -z "${_seen_full[$parent]:-}" ]]; then
+                    _seen_full["$parent"]=1; full_devs+=("$parent")
+                fi
             fi
         done
-        unset _seen
+        unset _seen _seen_full
     fi
 
     prog 7 "Found ${#luks_devs[@]} LUKS container(s)${luks_devs[*]:+: ${luks_devs[*]}}"
@@ -827,6 +1036,12 @@ wipe_real() {
         fi
         (( ${#parent_devs[@]} )) && plan_note "Parent disk(s) in scope: ${parent_devs[*]}" || true
     fi
+
+    # Sizes live in the metadata Phase 1 is about to destroy: read them now.
+    if [[ "${OVERWRITE_LUKS_HEADER:-false}" == true || "${WIPE_FULL_DEVICE:-false}" == true ]]; then
+        measure_luks_headers ${luks_devs[@]+"${luks_devs[@]}"}
+    fi
+    if [[ "${WIPE_FULL_DEVICE:-false}" == true ]]; then snapshot_raid; fi
 
     dhead "Phase 1 — cryptographic destruction (always runs)"
     # ${arr[@]+"${arr[@]}"} expands to nothing (not an error) for an empty array
@@ -863,16 +1078,16 @@ wipe_real() {
     && [[ "${WIPE_FULL_DEVICE:-false}"      != true ]]; then
         dhead "Phase 2 — LUKS header-region overwrite"
         prog 51 "Phase 2 — overwriting LUKS header regions"
-        phase2_overwrite_headers "${luks_devs[@]}"
+        phase2_overwrite_headers ${luks_devs[@]+"${luks_devs[@]}"}
     elif (( DRYRUN )); then
         plan_head "Phase 2 — LUKS header-region overwrite"
         plan_skip "disabled (needs OVERWRITE_LUKS_HEADER=true and no full-device wipe)"
     fi
 
     if [[ "${WIPE_FULL_DEVICE:-false}" == true ]]; then
-        dhead "Phase 3 — full block-device overwrite + RAID teardown"
+        dhead "Phase 3 — fast RAID teardown + full block-device overwrite"
         prog 52 "Phase 3 — wiping full block device(s) + RAID teardown"
-        phase3_wipe_full_devices ${parent_devs[@]+"${parent_devs[@]}"}
+        phase3_wipe_full_devices ${full_devs[@]+"${full_devs[@]}"}
     elif (( DRYRUN )); then
         plan_head "Phase 3 — full block-device overwrite"
         plan_skip "disabled (WIPE_FULL_DEVICE=false)"
@@ -883,6 +1098,9 @@ wipe_real() {
     # working binaries. After this, only bash builtins + procfs are reliable.
     if [[ "${WIPE_BOOT_ARTIFACTS:-false}" == true ]]; then
         wipe_parent_tables ${parent_devs[@]+"${parent_devs[@]}"}
+    elif [[ "${WIPE_FULL_DEVICE:-false}" == true ]]; then
+        # RAID disks skip the full overwrite, so their tables still need wiping.
+        wipe_parent_tables ${raid_disks[@]+"${raid_disks[@]}"}
     fi
 
     dhead "Phase 4 — power off"
