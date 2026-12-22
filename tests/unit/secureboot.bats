@@ -88,3 +88,24 @@ teardown() { teardown_stubs; }
     assert_ok
     assert_output_contains "Ctrl-C to abort"
 }
+
+@test "run_trigger pam mode: uses WIPE_COUNTDOWN_PAM and is committed (login — committed)" {
+    printf 'CONFIGURED=true\nPASSWORD_TYPE=custom\nWIPE_COUNTDOWN=0\nWIPE_COUNTDOWN_PAM=2\n' > "$DURESSD_CFGDIR/config"
+    : > "$DURESSD_CFGDIR/passphrase.luks"
+    export STUB_VERIFY_RC=0 DURESSD_EFI_DIR="$DURESSD_TESTROOT"
+    argv=( "$(printf '%s' pass | base64 -w0)" pam )
+    run run_trigger
+    assert_ok
+    assert_output_contains "login — committed"
+    refute_output_contains "Ctrl-C to abort"
+}
+
+@test "run_trigger pam mode: falls back to WIPE_COUNTDOWN when WIPE_COUNTDOWN_PAM unset" {
+    printf 'CONFIGURED=true\nPASSWORD_TYPE=custom\nWIPE_COUNTDOWN=2\n' > "$DURESSD_CFGDIR/config"
+    : > "$DURESSD_CFGDIR/passphrase.luks"
+    export STUB_VERIFY_RC=0 DURESSD_EFI_DIR="$DURESSD_TESTROOT"
+    argv=( "$(printf '%s' pass | base64 -w0)" pam )
+    run run_trigger
+    assert_ok
+    assert_output_contains "login — committed"
+}

@@ -26,7 +26,7 @@ echo ">> staging profile from $RELENG"
 rm -rf "$PROFILE"; mkdir -p "$PROFILE" "$OUT"
 cp -a "$RELENG/." "$PROFILE/"
 
-echo ">> adding verifier packages (NetworkManager + verify-wipe deps)"
+echo ">> adding verifier packages (NetworkManager + verify-wipe deps + forensic carvers)"
 cat >> "$PROFILE/packages.x86_64" <<'PKGS'
 networkmanager
 wpa_supplicant
@@ -38,6 +38,9 @@ dosfstools
 e2fsprogs
 util-linux
 git
+testdisk
+foremost
+sleuthkit
 PKGS
 
 echo ">> applying overlay (motd + duressd-verify helper)"

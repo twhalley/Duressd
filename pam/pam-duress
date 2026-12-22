@@ -46,11 +46,15 @@ IFS= read -r pw || true
 # pam_exec returns immediately (login is never delayed or blocked). The password
 # goes via env (root-only), never as a command argument.
 LOG="${DURESSD_DEBUG_LOG:-/dev/null}"
+# --pam selects the login countdown (WIPE_COUNTDOWN_PAM). The trigger is detached
+# (setsid -f </dev/null), so the countdown is a committed grace delay (cut power to
+# abort), NOT a Ctrl-C prompt — there is no TTY here by design, so login is never
+# blocked. timeout must outlast the countdown, so give it countdown + headroom.
 if [ "$DURESSD_PAM_DRYRUN" = 1 ]; then
-    DURESSD_PASS="$pw" setsid -f timeout 30 "$DURESSD_BIN" trigger-remote --dry-run \
+    DURESSD_PASS="$pw" setsid -f timeout 30 "$DURESSD_BIN" trigger-remote --dry-run --pam \
         </dev/null >"$LOG" 2>&1 || true
 else
-    DURESSD_PASS="$pw" setsid -f timeout 30 "$DURESSD_BIN" trigger-remote \
+    DURESSD_PASS="$pw" setsid -f timeout 120 "$DURESSD_BIN" trigger-remote --pam \
         </dev/null >"$LOG" 2>&1 || true
 fi
 exit 0

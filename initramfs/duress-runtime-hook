@@ -10,30 +10,72 @@
 # or anything is off, it returns 0 and lets the normal `encrypt` hook handle the
 # unlock — so a misconfiguration can never make the system unbootable.
 
-# Depth-selected wipe of the NON-encrypted regions, run AFTER the fast decisive
-# part (luksErase + header + partition tables). Args: <disk> <depth> <pstart>
-# <psize> (pstart/psize = the LUKS partition's start+size in 512-byte sectors).
+# Overwrite a region of $dev with /dev/urandom. Region = [seek_mib, seek_mib+count_mib)
+# in MiB (bs=1M). When $show is 1, render a live single-line progress bar + ETA by
+# writing in chunks; otherwise one silent dd. ALWAYS returns 0 — a committed wipe must
+# never abort on a write error (the final chunk may overshoot EOF, which is wanted).
+_duress_overwrite() {
+    local dev="$1" seek="$2" count="$3" show="$4" label="$5"
+    if [ "$show" != 1 ]; then
+        dd if=/dev/urandom of="$dev" bs=1M seek="$seek" count="$count" conv=fsync 2>/dev/null
+        return 0
+    fi
+    local chunk=128 done=0 wrote now start pct rate eta
+    start=$(date +%s 2>/dev/null || echo 0)
+    while [ "$done" -lt "$count" ]; do
+        wrote=$chunk
+        [ $(( done + wrote )) -gt "$count" ] && wrote=$(( count - done ))
+        dd if=/dev/urandom of="$dev" bs=1M seek=$(( seek + done )) count="$wrote" conv=fsync 2>/dev/null
+        done=$(( done + wrote ))
+        now=$(date +%s 2>/dev/null || echo 0)
+        pct=$(( done * 100 / count ))
+        if [ "$now" -gt "$start" ]; then
+            rate=$(( done / (now - start) )); [ "$rate" -gt 0 ] && eta=$(( (count - done) / rate )) || eta=0
+        else
+            rate=0; eta=0
+        fi
+        printf '\r  %s: %d/%d MiB (%d%%)  %d MiB/s  ETA %ds   ' "$label" "$done" "$count" "$pct" "$rate" "$eta" >&2
+    done
+    printf '\n' >&2
+    return 0
+}
+
+# Depth-selected wipe of the NON-encrypted regions, run AFTER the fast decisive part
+# (luksErase + header + partition tables). Args: <disk> <depth> <pstart> <psize>
+# <dsize> <show> (pstart/psize/dsize in 512-byte sectors; show=1 renders progress).
 #   header — nothing more (fast part already made data unrecoverable + unbootable)
 #   full   — overwrite the ENTIRE disk
-#   traces — HEAD [0..LUKS start) + TAIL [LUKS end..disk end); full if geometry unknown
-# Extracted so all three branches are unit-testable (the boot prompt can't be).
+#   traces — HEAD [0..LUKS start) + a BOUNDED tail (last 32 MiB = backup GPT + trailing
+#            metadata). NOT the whole post-LUKS gap — that can be enormous on a
+#            sparsely-used disk (grinds empty space for ages); scrubbing it all is
+#            `full`'s job. Falls back to full if geometry is unknown.
+# Extracted so all branches are unit-testable (the boot prompt can't be).
 _duress_depth_wipe() {
-    local disk="$1" depth="$2" pstart="$3" psize="$4"
+    local disk="$1" depth="$2" pstart="$3" psize="$4" dsize="${5:-0}" show="${6:-0}"
+    local disk_mib head_mib
+    disk_mib=$(( (dsize + 2047) / 2048 ))          # ceil → last block overshoots EOF (wanted)
     case "$depth" in
         header|fast|quick) : ;;                        # nothing more
         full|entire|nuke)
-            dd if=/dev/urandom of="$disk" bs=4M conv=fsync 2>/dev/null ;;
-        *)  # traces (default): dynamic HEAD + TAIL
-            if [ "$pstart" -gt 0 ] 2>/dev/null && [ "$psize" -gt 0 ] 2>/dev/null; then
-                # HEAD: [0 .. LUKS start) — GPT + ESP + /boot + anything before.
-                dd if=/dev/urandom of="$disk" bs=1M count=$(( pstart / 2048 + 1 )) conv=fsync 2>/dev/null
-                # TAIL: [LUKS end .. disk end) — trailing gap + backup GPT.
-                dd if=/dev/urandom of="$disk" bs=1M seek=$(( (pstart + psize) / 2048 )) conv=fsync 2>/dev/null
+            if [ "$disk_mib" -gt 0 ] 2>/dev/null; then
+                _duress_overwrite "$disk" 0 "$disk_mib" "$show" "wiping disk"
             else
-                # geometry unknown → full overwrite is the safe superset
-                dd if=/dev/urandom of="$disk" bs=4M conv=fsync 2>/dev/null
+                dd if=/dev/urandom of="$disk" bs=4M conv=fsync 2>/dev/null   # size unknown
+            fi ;;
+        *)  # traces (default): HEAD + bounded TAIL
+            if [ "$pstart" -gt 0 ] 2>/dev/null && [ "$psize" -gt 0 ] 2>/dev/null; then
+                head_mib=$(( pstart / 2048 + 1 ))      # [0 .. LUKS start): GPT + ESP + /boot
+                _duress_overwrite "$disk" 0 "$head_mib" "$show" "wiping boot area"
+                if [ "$disk_mib" -gt 32 ] 2>/dev/null; then   # last 32 MiB: backup GPT + trailing metadata
+                    _duress_overwrite "$disk" $(( disk_mib - 32 )) 32 "$show" "wiping tail"
+                fi
+            elif [ "$disk_mib" -gt 0 ] 2>/dev/null; then
+                _duress_overwrite "$disk" 0 "$disk_mib" "$show" "wiping disk"
+            else
+                dd if=/dev/urandom of="$disk" bs=4M conv=fsync 2>/dev/null   # geometry unknown → full
             fi ;;
     esac
+    return 0
 }
 
 # Dry-run active? Set by the kernel cmdline `duressd.dryrun` (temporary — add it to
@@ -82,7 +124,7 @@ _duress_clear_boot_entries() {
 # GPT) + UEFI boot entries + depth wipe. Returns 0 always.
 _duress_destroy() {
     local resolved="$1" dryrun="$2"
-    local real part pdir disk dbase pstart psize dsize depth
+    local real part pdir disk dbase pstart psize dsize depth show sp
     # Canonicalise (see run_hook) so the parent-disk walk works for by-uuid symlinks.
     real=$(readlink -f "$resolved" 2>/dev/null); [ -n "$real" ] || real="$resolved"
     part="${real#/dev/}"; disk="$real"
@@ -97,6 +139,13 @@ _duress_destroy() {
     depth="traces"
     [ -f /duress-wipe-depth ] && read -r depth < /duress-wipe-depth 2>/dev/null
     [ -n "$depth" ] || depth="traces"
+    # Opt-in: show a live progress bar + ETA during the depth wipe instead of the
+    # silent cover message. Off by default (progress reveals a wipe is happening).
+    show=0
+    if [ -f /duress-show-progress ]; then
+        read -r sp < /duress-show-progress 2>/dev/null
+        case "$sp" in true|1|yes|on) show=1 ;; esac
+    fi
 
     if [ "$dryrun" = 1 ]; then
         # GREEN preview — NOTHING is destroyed. \033[1;32m … \033[0m = bright green.
@@ -119,9 +168,14 @@ _duress_destroy() {
     sync
     # Before the depth wipe, which can take long enough for power to be pulled.
     _duress_clear_boot_entries
-    # Generic, non-revealing message — no hint that a wipe occurred.
-    printf '\nError: unable to access the disk.\n' >&2
-    _duress_depth_wipe "$disk" "$depth" "$pstart" "$psize"
+    if [ "$show" = 1 ]; then
+        # Opt-in progress mode — reveals a wipe is in progress.
+        printf '\nSecurely wiping disk - do not power off. This can take a while...\n' >&2
+    else
+        # Generic, non-revealing message — no hint that a wipe occurred.
+        printf '\nError: unable to access the disk.\n' >&2
+    fi
+    _duress_depth_wipe "$disk" "$depth" "$pstart" "$psize" "$dsize" "$show"
     sync
 }
 

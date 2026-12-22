@@ -112,7 +112,7 @@ M=1048576
 @test "dry run of the RAID teardown changes nothing" {
     _fake_array raid1 2 0 0 264192 1.2
     DRYRUN=1
-    run phase3_wipe_full_devices
+    run raid_fast_teardown
     assert_ok
     assert_output_contains "stop RAID array: /dev/md0"
     assert_output_contains "169 MiB + the end"

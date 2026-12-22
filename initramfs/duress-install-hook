@@ -44,6 +44,22 @@ build() {
     add_file "$tmp" /duress-wipe-depth
     rm -f "$tmp"
 
+    # Boot-wipe progress display (opt-in). BOOT_WIPE_SHOW_PROGRESS=true shows a live
+    # progress bar + ETA during the depth wipe instead of the silent cover message
+    # (the cover message hides that a wipe is happening, so progress is off by default).
+    local show=false
+    if [[ -f "$cfgdir/config" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            case "$line" in
+                BOOT_WIPE_SHOW_PROGRESS=true|BOOT_WIPE_SHOW_PROGRESS=1|BOOT_WIPE_SHOW_PROGRESS=yes)  show=true ;;
+                BOOT_WIPE_SHOW_PROGRESS=false|BOOT_WIPE_SHOW_PROGRESS=0|BOOT_WIPE_SHOW_PROGRESS=no)   show=false ;;
+            esac
+        done < "$cfgdir/config"
+    fi
+    tmp="$(mktemp)"; printf '%s\n' "$show" > "$tmp"
+    add_file "$tmp" /duress-show-progress
+    rm -f "$tmp"
+
     add_runscript
 }
 
