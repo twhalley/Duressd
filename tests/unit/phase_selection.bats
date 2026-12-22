@@ -81,6 +81,37 @@ teardown() { teardown_stubs; }
     refute_output_contains "Phase 2.5 — dismantling RAID arrays"
 }
 
+# ── WIPE_ALL_DEVICES — scorched-earth scope (non-LUKS disks too) ───────────────
+@test "wipe-all-devices forces Phase 3 + RAID teardown even with WIPE_FULL_DEVICE=false" {
+    export OVERWRITE_LUKS_HEADER=false WIPE_FULL_DEVICE=false WIPE_ALL_DEVICES=true
+    run wipe_real
+    assert_ok
+    assert_output_contains "Phase 3 — wiping full"
+    assert_output_contains "Phase 2.5 — dismantling RAID arrays"
+    stub_called blkdiscard
+}
+
+@test "wipe-all-devices: a plain disk with NO LUKS header still gets Phase 3 wiped" {
+    export STUB_LUKS_DEVICES=""                  # nothing encrypted on this box
+    export STUB_LSBLK_NAMETYPE=$'/dev/sdb disk'  # one plain, unencrypted disk
+    export OVERWRITE_LUKS_HEADER=false WIPE_FULL_DEVICE=false WIPE_ALL_DEVICES=true
+    run wipe_real
+    assert_ok
+    assert_output_contains "Phase 3 — wiping full"
+    assert_output_contains "/dev/sdb"
+    stub_called blkdiscard
+}
+
+@test "default scope (WIPE_ALL_DEVICES off): a plain non-LUKS disk is left untouched" {
+    export STUB_LUKS_DEVICES="" STUB_LSBLK_NAMETYPE=$'/dev/sdb disk'
+    export OVERWRITE_LUKS_HEADER=false WIPE_FULL_DEVICE=false WIPE_ALL_DEVICES=false
+    run wipe_real
+    assert_ok
+    refute_output_contains "Phase 3 — wiping full"
+    refute_output_contains "/dev/sdb"
+    stub_not_called blkdiscard
+}
+
 @test "poweroff is suppressed in test mode" {
     export OVERWRITE_LUKS_HEADER=false WIPE_FULL_DEVICE=false
     run wipe_real

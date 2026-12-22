@@ -344,7 +344,7 @@ cmd_status() {
     local result
     result=$(send_cmd "$CYN" STATUS) || return 1
 
-    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wrd="" wba="" whk="" wsb="" wcd="" wcp="" bsp=""
+    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wad="" wrd="" wba="" whk="" wsb="" wcd="" wcp="" bsp=""
     for pair in $result; do
         case "${pair%%=*}" in
             state)                 state="${pair#*=}" ;;
@@ -353,6 +353,7 @@ cmd_status() {
             verify_device)         vdev="${pair#*=}" ;;
             overwrite_luks_header) olh="${pair#*=}" ;;
             wipe_full_device)      wfd="${pair#*=}" ;;
+            wipe_all_devices)      wad="${pair#*=}" ;;
             wipe_raid)             wrd="${pair#*=}" ;;
             wipe_boot_artifacts)   wba="${pair#*=}" ;;
             wipe_hardware_keys)    whk="${pair#*=}" ;;
@@ -382,6 +383,8 @@ cmd_status() {
     printf '  %-30s %s\n' "Wipe Secure Boot keys:" "${wsb:-false}" >&2
     printf '  %-30s %s\n' "Tear down RAID arrays:"  "${wrd:-false}" >&2
     printf '  %-30s %s\n' "Wipe full device(s):"   "${wfd:-false}" >&2
+    printf '  %-30s %s\n' "Wipe ALL disks (non-LUKS too):" \
+        "$( [[ "${wad:-false}" == true ]] && echo "${RED}${BLD}yes${RST}" || echo "no" )" >&2
     printf '  %-30s %s\n' "Countdown — local (s):"  "${wcd:-0}" >&2
     printf '  %-30s %s\n' "Countdown — login/PAM (s):" "${wcp:-0}" >&2
     printf '  %-30s %s\n' "Boot wipe progress bar:"  "${bsp:-false}" >&2
@@ -550,6 +553,21 @@ cmd_configure() {
     fi
     echo >&2
 
+    local wipe_all_devices
+    wipe_all_devices=$(yn_bool "$(ask \
+        "Also overwrite EVERY attached disk — even ones with NO encryption?   [y/N]: ")")
+    if [[ "$wipe_all_devices" == true ]]; then
+        warn "  Scorched earth: at trigger time EVERY disk the kernel sees is wiped —"
+        warn "  including plain unencrypted data disks and ANY USB/backup drive left"
+        warn "  plugged in. luksErase only reaches encrypted disks, so this forces a"
+        warn "  full-device overwrite of the rest (implies Phase 3) and takes as long"
+        warn "  as Phase 3 on the slowest disk. Default scope is LUKS-only."
+    else
+        info "  Scope stays LUKS-only (recommended) — plain unencrypted disks survive,"
+        info "  and nothing you plug in before a trigger is at risk. Encrypt what matters."
+    fi
+    echo >&2
+
     echo >&2
     info "Countdown + on-screen warning before the wipe runs — a grace window so an"
     info "accidental or coerced trigger can still be stopped. The local trigger's"
@@ -597,6 +615,7 @@ cmd_configure() {
         "$wipe_raid" \
         "$wipe_countdown_pam" \
         "$boot_show_progress" \
+        "$wipe_all_devices" \
         ${cur_arg[@]+"${cur_arg[@]}"} || return
 
     echo >&2

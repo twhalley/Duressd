@@ -428,10 +428,21 @@ _real_daemon() {
     assert_output_contains "PASSWORD_TYPE=custom"
     assert_output_contains "OVERWRITE_LUKS_HEADER=false"
     assert_output_contains "WIPE_FULL_DEVICE=false"
+    assert_output_contains "WIPE_ALL_DEVICES=false"
     assert_output_contains "WIPE_BOOT_ARTIFACTS=true"
     assert_output_contains "WIPE_HARDWARE_KEYS=false"
     assert_output_contains "WIPE_SECUREBOOT_KEYS=false"
     assert_output_contains "WIPE_COUNTDOWN=7"
+}
+
+@test "configure e2e: answering the all-drives prompt YES stores WIPE_ALL_DEVICES=true" {
+    export STUB_LSBLK_NAME=/dev/fake1 STUB_LUKS_DEVICES=/dev/fake1
+    PASS_Q=( "Strongpass123" "Strongpass123" ); _cfg_stubs; _real_daemon
+    ask() { case "$1" in *Choice*) printf 2 ;; *"EVERY attached disk"*) printf y ;; *) printf n ;; esac; }
+    run cmd_configure
+    assert_ok
+    run cat "$DURESSD_CFGDIR/config"
+    assert_output_contains "WIPE_ALL_DEVICES=true"
 }
 
 @test "configure e2e luks: the daemon stores exactly the options chosen" {
