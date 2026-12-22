@@ -13,6 +13,7 @@ setup() {
     export STUB_PKNAME="sda"
     export STUB_LSBLK_NAMETYPE="sda disk"   # _disk_of walks /dev/sda2 → /dev/sda
     export STUB_SIZE=10485760   # 10 MiB → a single overwrite chunk
+    export WIPE_RAID=false      # RAID teardown (Phase 2.5) off unless a test opts in
 }
 teardown() { teardown_stubs; }
 
@@ -55,6 +56,29 @@ teardown() { teardown_stubs; }
     assert_ok
     assert_output_contains "Phase 3 — wiping full"
     refute_output_contains "Phase 2 — overwriting"
+}
+
+@test "wipe-raid flag: Phase 2.5 RAID teardown runs, Phase 3 does not" {
+    export OVERWRITE_LUKS_HEADER=false WIPE_FULL_DEVICE=false WIPE_RAID=true
+    run wipe_real
+    assert_ok
+    assert_output_contains "Phase 2.5 — dismantling RAID arrays"
+    refute_output_contains "Phase 3 — wiping full"
+}
+
+@test "wipe-full flag implies the RAID teardown phase runs too" {
+    export OVERWRITE_LUKS_HEADER=false WIPE_FULL_DEVICE=true WIPE_RAID=false
+    run wipe_real
+    assert_ok
+    assert_output_contains "Phase 2.5 — dismantling RAID arrays"
+    assert_output_contains "Phase 3 — wiping full"
+}
+
+@test "default flags: the RAID teardown phase does NOT run" {
+    export OVERWRITE_LUKS_HEADER=false WIPE_FULL_DEVICE=false WIPE_RAID=false
+    run wipe_real
+    assert_ok
+    refute_output_contains "Phase 2.5 — dismantling RAID arrays"
 }
 
 @test "poweroff is suppressed in test mode" {

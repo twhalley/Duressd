@@ -138,7 +138,16 @@ _cfg_stubs() {
     PASS_Q=( "old-current-pass" "newtypo-a" "newtypo-b" "Brandnewpass9" "Brandnewpass9" )
     _cfg_stubs
     SENT="$DURESSD_TESTROOT/sent"
-    send_cmd() { shift 2; printf '%s\n' "$*" > "$SENT"; return 0; }
+    # change-passphrase now probes STATUS first (configured? custom vs luks type).
+    send_cmd() {
+        shift                               # colour
+        local c="$1"; shift
+        case "$c" in
+            STATUS)            printf 'configured=true password_type=custom verify_device=none\n' ;;
+            CHANGE_PASSPHRASE) printf '%s\n' "$*" > "$SENT" ;;
+        esac
+        return 0
+    }
     run cmd_change_passphrase
     assert_ok
     assert_output_contains "do not match"
@@ -150,7 +159,7 @@ _cfg_stubs() {
 @test "change-passphrase: a too-short new pin re-prompts (not accepted)" {
     PASS_Q=( "old-current-pass" "short" "short" "Brandnewpass9" "Brandnewpass9" )
     _cfg_stubs
-    send_cmd() { return 0; }
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=true password_type=custom\n'; return 0; }
     run cmd_change_passphrase
     assert_ok
     assert_output_contains "too short"
@@ -159,10 +168,29 @@ _cfg_stubs() {
 @test "change-passphrase: reusing the current pin re-prompts" {
     PASS_Q=( "old-current-pass" "old-current-pass" "old-current-pass" "Brandnewpass9" "Brandnewpass9" )
     _cfg_stubs
-    send_cmd() { return 0; }
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=true password_type=custom\n'; return 0; }
     run cmd_change_passphrase
     assert_ok
     assert_output_contains "same as the current"
+}
+
+@test "change-passphrase: refuses early when NOT configured (no new-pin prompt)" {
+    _cfg_stubs
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=false\n'; return 0; }
+    run cmd_change_passphrase
+    assert_fail
+    assert_output_contains "Not configured"
+    refute_output_contains "Replacing the custom duress passphrase"
+}
+
+@test "change-passphrase: LUKS-type config points at luksChangeKey, changes nothing" {
+    _cfg_stubs
+    send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=true password_type=luks verify_device=/dev/fakeX\n'; return 0; }
+    run cmd_change_passphrase
+    assert_ok
+    assert_output_contains "luksChangeKey"
+    assert_output_contains "/dev/fakeX"
+    refute_output_contains "Replacing the custom duress passphrase"
 }
 
 # ── status: armed-triggers panel + Secure Boot field ──────────────────────────
@@ -477,7 +505,7 @@ _real_daemon() {
     send_cmd() { shift; [[ "$1" == STATUS ]] && printf 'configured=false\n'; return 0; }
     run cmd_configure
     assert_ok
-    [ "$(cat "$ORDER")" = "1.5 1.6 1.7 2 3 " ]
+    [ "$(cat "$ORDER")" = "1.5 1.6 1.7 2 2.5 3 " ]
 }
 
 # ── status: verify device ─────────────────────────────────────────────────────

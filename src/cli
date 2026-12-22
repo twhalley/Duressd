@@ -186,7 +186,11 @@ send_cmd() {
 }
 
 b64()     { printf '%s' "$1" | base64 -w0; }
-yn_bool() { [[ "$1" =~ ^[Yy]$ ]] && echo true || echo false; }
+yn_bool() {   # yn_bool <answer> [default: n] — a blank answer takes the default
+    local ans="${1:-}" def="${2:-n}"
+    [[ -z "$ans" ]] && ans="$def"
+    [[ "$ans" =~ ^[Yy]$ ]] && echo true || echo false
+}
 
 # True when the daemon reports a stored config. Lets a command fail early — with
 # an actionable message, BEFORE prompting for a passphrase — instead of taking a
@@ -229,11 +233,12 @@ read_pass() {
 
 ask() {
     local prompt="$1"
-    local ans
+    local ans rc
     printf '%s' "${BLD}" >&2
-    read -rp "  $prompt" ans
+    read -rp "  $prompt" ans; rc=$?
     printf '%s' "${RST}" >&2
     echo "$ans"
+    return "$rc"   # non-zero on EOF (Ctrl-D / closed stdin) so menu loops can quit
 }
 
 section() { echo -e "\n${CYN}▶  $*${RST}" >&2; }
@@ -339,7 +344,7 @@ cmd_status() {
     local result
     result=$(send_cmd "$CYN" STATUS) || return 1
 
-    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wba="" whk="" wsb="" wcd=""
+    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wrd="" wba="" whk="" wsb="" wcd=""
     for pair in $result; do
         case "${pair%%=*}" in
             state)                 state="${pair#*=}" ;;
@@ -348,6 +353,7 @@ cmd_status() {
             verify_device)         vdev="${pair#*=}" ;;
             overwrite_luks_header) olh="${pair#*=}" ;;
             wipe_full_device)      wfd="${pair#*=}" ;;
+            wipe_raid)             wrd="${pair#*=}" ;;
             wipe_boot_artifacts)   wba="${pair#*=}" ;;
             wipe_hardware_keys)    whk="${pair#*=}" ;;
             wipe_secureboot_keys)  wsb="${pair#*=}" ;;
@@ -372,6 +378,7 @@ cmd_status() {
     printf '  %-30s %s\n' "Wipe boot artifacts:"   "${wba:-false}" >&2
     printf '  %-30s %s\n' "Wipe hardware keys:"    "${whk:-false}" >&2
     printf '  %-30s %s\n' "Wipe Secure Boot keys:" "${wsb:-false}" >&2
+    printf '  %-30s %s\n' "Tear down RAID arrays:"  "${wrd:-false}" >&2
     printf '  %-30s %s\n' "Wipe full device(s):"   "${wfd:-false}" >&2
     printf '  %-30s %s\n' "Countdown (s):"         "${wcd:-0}" >&2
     _armed_triggers
@@ -485,7 +492,7 @@ cmd_configure() {
 
     local wipe_boot_artifacts
     wipe_boot_artifacts=$(yn_bool "$(ask \
-        "Phase 1.5 — wipe boot artifacts (ESP, /boot, MBR, UEFI entries)?     [y/N]: ")")
+        "Phase 1.5 — wipe boot artifacts (ESP, /boot, MBR, UEFI entries)?     [Y/n]: ")" y)
     info "  Removes the bootloader and unencrypted /boot so no OS remains."
     info "  Recommended for GRUB, systemd-boot, and especially Qubes OS."
     echo >&2
@@ -510,21 +517,28 @@ cmd_configure() {
 
     local overwrite_luks_header
     overwrite_luks_header=$(yn_bool "$(ask \
-        "Phase 2 — overwrite each LUKS header region with random data?        [y/N]: ")")
+        "Phase 2 — overwrite each LUKS header region with random data?        [Y/n]: ")" y)
     info "  Sized from each container automatically (40 MiB if it cannot be read)."
     info "  Slower but overwrites raw header bytes for forensic plausible deniability."
     echo >&2
 
+    local wipe_raid
+    wipe_raid=$(yn_bool "$(ask \
+        "Phase 2.5 — dismantle RAID arrays + zero member superblocks?         [Y/n]: ")" y)
+    info "  Stops in-scope md arrays and wipes their RAID metadata (seconds)."
+    info "  A harmless no-op with no RAID; runs automatically before a full wipe."
+    echo >&2
+
     local wipe_full_device
     wipe_full_device=$(yn_bool "$(ask \
-        "Phase 3 — overwrite entire parent disk(s) + fast RAID destruction?   [y/N]: ")")
+        "Phase 3 — overwrite the ENTIRE parent disk(s), end to end?           [y/N]: ")")
     if [[ "$wipe_full_device" == true ]]; then
         local _b _gib _mins
         _b=$(lsblk -bdno SIZE,TYPE 2>/dev/null | awk '$2=="disk"{s+=$1} END{print s+0}')
         _gib=$(( _b / 1024 / 1024 / 1024 ))
         _mins=$(( _b / 1024 / 1024 / 100 / 60 ))     # ~100 MB/s, conservative estimate
-        info "RAID members are done first and take seconds: only their start and end are"
-        info "overwritten, then the array is dismantled."
+        info "RAID members are handled by Phase 2.5 (start/end + superblock) and skipped"
+        info "here, so they are not overwritten end to end."
         warn "Phase 3 overwrites EVERY sector of all other parent disks: up to ~${_gib} GiB."
         warn "At ~100 MB/s that is roughly ${_mins} min — far longer on HDD/USB, and it"
         warn "likely will NOT finish under duress. luksErase (Phase 1) already makes the"
@@ -551,6 +565,7 @@ cmd_configure() {
         "$wipe_boot_artifacts" \
         "$wipe_hardware_keys" \
         "$wipe_secureboot_keys" \
+        "$wipe_raid" \
         ${cur_arg[@]+"${cur_arg[@]}"} || return
 
     echo >&2
@@ -561,6 +576,7 @@ cmd_configure() {
 # ── unconfigure ───────────────────────────────────────────────────────────────
 cmd_unconfigure() {
     section "Remove Duress Configuration"
+    require_configured || return 1
     warn "This erases the Argon2id keyslot and removes the config file."
     local pass
     pass=$(read_pass "Duress passphrase (or LUKS passphrase if type=luks): ")
@@ -1256,6 +1272,7 @@ cmd_install_login_trigger() {
 # ── wipe unused ───────────────────────────────────────────────────────────────
 cmd_wipe_unused() {
     section "Wipe Unused Space on LUKS Volumes"
+    require_configured || return 1
     info "Fills all unallocated sectors on every mounted LUKS volume with zeros"
     info "so deleted files cannot be recovered forensically."
     echo >&2
@@ -1592,8 +1609,24 @@ cmd_health() {
 # ── change passphrase ─────────────────────────────────────────────────────────
 cmd_change_passphrase() {
     section "Change Duress Passphrase"
-    info "Only available for password type 'custom' (Argon2id)."
-    info "For LUKS type, use: cryptsetup luksChangeKey <device>"
+    require_configured || return 1
+    # A LUKS-type config stores no duressd secret to re-key — the duress passphrase
+    # IS your real disk key. Detect that up front and point at cryptsetup, instead of
+    # collecting a whole new passphrase and only then having the daemon reject it.
+    local _st pt="" vdev="" _p
+    _st=$(send_cmd "$CYN" STATUS 2>/dev/null || true)
+    for _p in $_st; do
+        [[ "$_p" == password_type=* ]] && pt="${_p#*=}"
+        [[ "$_p" == verify_device=* ]] && vdev="${_p#*=}"
+    done
+    if [[ "$pt" == luks ]]; then
+        info "This config authenticates with an existing LUKS passphrase, not a stored"
+        info "duressd secret. Change that key directly with:"
+        info "  cryptsetup luksChangeKey ${vdev:-<device>}"
+        return 0
+    fi
+    info "Replacing the custom duress passphrase (Argon2id)."
+    info "The CURRENT passphrase is required to authorize this change."
     echo >&2
     local old_pass new_pass confirm minlen="${DURESSD_MIN_PASSPHRASE:-8}" attempts=0
     old_pass=$(read_pass "Current duress passphrase: ")
@@ -1794,7 +1827,7 @@ cmd_menu_triggers() {
         echo -e "  ${DIM}q  Back${RST}" >&2
         echo >&2
         local choice depth
-        choice=$(ask "Choice: ")
+        choice=$(ask "Choice: ") || return 0   # EOF (Ctrl-D) → back out of the submenu
         case "$choice" in
             1)
                 _confirm "Install the boot trigger? This rebuilds the initramfs." || continue
@@ -1858,22 +1891,27 @@ cmd_menu() {
         echo -e "  ${DIM}q  Quit${RST}" >&2
         echo >&2
         local choice
-        choice=$(ask "Choice: ")
+        choice=$(ask "Choice: ") || { echo >&2; exit 0; }   # EOF (Ctrl-D) → quit cleanly
+        # Each action runs as its own process via _run_sub ("$0" <cmd> || true): a
+        # non-zero exit (wrong passphrase, a declined prompt, 3 bad tries) then
+        # returns to the menu instead of tripping the menu's own `set -e` and
+        # killing it — while each command keeps its OWN set -e, which an in-process
+        # `cmd_x || true` would silently switch off for the whole function body.
         case "$choice" in
-            1) cmd_status ;;
-            2) cmd_health ;;
-            3) cmd_scan ;;
-            4) cmd_logs ;;
-            5) cmd_configure ;;
-            6) cmd_change_passphrase ;;
-            7) cmd_unconfigure ;;
-            8) cmd_passgen ;;
-            9) cmd_verify ;;
-            0) cmd_wipe_unused ;;
+            1) _run_sub status ;;
+            2) _run_sub health ;;
+            3) _run_sub scan ;;
+            4) _run_sub logs ;;
+            5) _run_sub configure ;;
+            6) _run_sub change-passphrase ;;
+            7) _run_sub unconfigure ;;
+            8) _run_sub passgen ;;
+            9) _run_sub verify ;;
+            0) _run_sub wipe-unused ;;
             v|V)
                 local vdev
                 vdev=$(ask "Device to audit (e.g. /dev/sdb): ")
-                if [[ -n "$vdev" ]]; then cmd_verify_wipe "$vdev"; else bad "No device given."; fi ;;
+                if [[ -n "$vdev" ]]; then _run_sub verify-wipe "$vdev"; else bad "No device given."; fi ;;
             i|I) cmd_menu_triggers ;;
             d|D)
                 # The menu runs under sudo; the launchers belong on the desktop
@@ -1881,11 +1919,11 @@ cmd_menu() {
                 if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
                     sudo -H -u "$SUDO_USER" -- "$0" install-shortcuts || true
                 else
-                    cmd_install_shortcuts
+                    _run_sub install-shortcuts
                 fi ;;
-            p|P) cmd_dryrun ;;
-            t|T) cmd_test ;;
-            W) cmd_trigger ;;
+            p|P) _run_sub dry-run ;;
+            t|T) _run_sub test ;;
+            W) _run_sub trigger ;;
             q|Q) echo >&2; exit 0 ;;
             *) bad "Invalid choice." ;;
         esac
