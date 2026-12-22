@@ -26,7 +26,9 @@ daemon() { local IFS=$'\t'; printf '%s\n' "$*" | env -u DURESSD_LIB_ONLY bash "$
     run daemon VERIFY "$(b wrong-passphrase)"
     [ "$status" -ne 0 ]
 
-    run daemon CONFIGURE "" "$(b custom)" "$(b Otherpass456)" false false 0 false false false "$(b Strongpass123)"
+    # Full wire order: luks type duress overwrite full countdown boot hw sb raid
+    #                  countdown_pam boot_show_progress [current-passphrase for re-auth]
+    run daemon CONFIGURE "" "$(b custom)" "$(b Otherpass456)" false false 0 false false false false 0 false "$(b Strongpass123)"
     [ "$status" -eq 0 ]
     run daemon VERIFY "$(b Otherpass456)"
     [ "$status" -eq 0 ]
