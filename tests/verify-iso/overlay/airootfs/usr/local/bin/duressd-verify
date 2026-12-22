@@ -5,7 +5,15 @@
 #   duressd-verify /dev/sdX [extra verify-wipe.sh args...]
 #   duressd-verify                       # lists disks, prompts for the target
 #
-# SCENARIO env overrides the report label (default: sdboot-luks).
+# Runs the FULL forensic verify (foremost data-carve included) by default. For the
+# carve positive-control + NVRAM/TPM checks, pass the baseline you captured before
+# the wipe:
+#   duressd-verify /dev/sdX --baseline /path/to/baseline-dir
+# To prove the CORRECT password no longer unlocks the volume, export the real
+# passphrase first:  DURESSD_VERIFY_LUKS_PASS='…' duressd-verify /dev/sdX …
+#
+# Env: SCENARIO  report label (default: sdboot-luks)
+#      DURESSD_VERIFY_CARVE=0  skip the (slow) data-carve
 set -euo pipefail
 
 REPO=/root/Duressd
@@ -22,5 +30,8 @@ if [[ -n "$disk" ]]; then shift; else
 fi
 [[ -b "$disk" ]] || { echo "not a block device: $disk" >&2; exit 1; }
 
-echo ">> verifying $disk (read-only)…"
-exec bash "$VERIFY" "$disk" --scenario "${SCENARIO:-sdboot-luks}" "$@"
+carve_flag=()
+[[ "${DURESSD_VERIFY_CARVE:-1}" == 1 ]] && carve_flag=(--carve)
+
+echo ">> verifying $disk (read-only${carve_flag:+, full data-carve})…"
+exec bash "$VERIFY" "$disk" --scenario "${SCENARIO:-sdboot-luks}" "${carve_flag[@]}" "$@"

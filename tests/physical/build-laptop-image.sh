@@ -71,7 +71,7 @@ COUNTDOWN="${WIPE_COUNTDOWN:-0}"
 #            (GPT/ESP/boot + trailing/backup GPT). All cleartext OS traces gone,
 #            WITHOUT grinding the keyless encrypted data area — fast.
 #   full   — overwrite the entire disk. Slowest; no residual ciphertext.
-BOOT_WIPE_DEPTH="${BOOT_WIPE_DEPTH:-traces}"
+BOOT_WIPE_DEPTH="${BOOT_WIPE_DEPTH:-header}"
 case "$BOOT_WIPE_DEPTH" in header|traces|full) ;; *) echo "BOOT_WIPE_DEPTH must be header|traces|full" >&2; exit 1 ;; esac
 KEYOUT="${OUT}.duress-key"
 
@@ -290,7 +290,7 @@ cat > /etc/duressd/config <<CFG
 CONFIGURED=true
 PASSWORD_TYPE=custom
 VERIFY_DEVICE=
-OVERWRITE_LUKS_HEADER=false
+OVERWRITE_LUKS_HEADER=true
 WIPE_FULL_DEVICE=false
 WIPE_BOOT_ARTIFACTS=true
 WIPE_HARDWARE_KEYS=$WIPE_HW
@@ -298,6 +298,14 @@ WIPE_COUNTDOWN=$COUNTDOWN
 BOOT_WIPE_DEPTH=$BOOT_WIPE_DEPTH
 CFG
 chmod 0600 /etc/duressd/config
+
+# Arm the PAM login duress trigger (console / SSH / su / display-manager): entering
+# the duress passphrase at ANY login now fires the wipe. Shipped by install line
+# above but inert until this runs — without it the image boots "PAM login: not set
+# up". --force because this test image ships sshd PasswordAuthentication=yes, which
+# makes the duress passphrase REMOTELY TYPEABLE; acceptable on a disposable LAN test
+# box, NEVER on a real daily driver (there, use key-only SSH and drop --force).
+/usr/local/bin/duressd install-login-trigger --force
 
 # Build the initramfs LAST — the oracle AND the config (which the `duress` build
 # hook reads for BOOT_WIPE_DEPTH) both exist now, so the hook bakes them both in.

@@ -11,6 +11,14 @@ set -euo pipefail
 
 DISK=""; SCENARIO="unspecified"; OUTDIR=""
 MARKER="${DURESSD_MARKER:-DURESSD-PHYSICAL-TEST-MARKER}"
+# Unique per-run canaries so a STALE marker from an earlier test can never produce
+# a false "wipe failed". CARVE_CANARY rides inside a minimal-but-recoverable GIF
+# planted in the cleartext boot region — a positive control the carver must NOT be
+# able to recover after a good wipe. FS_SECRET is written into the ENCRYPTED root to
+# prove the at-rest user data is unrecoverable once the LUKS key is destroyed.
+RUN_ID="$(date +%Y%m%d-%H%M%S)-${RANDOM}"
+CARVE_CANARY="${DURESSD_CARVE_CANARY:-DURESSD-CARVE-CANARY-$RUN_ID}"
+FS_SECRET="${DURESSD_FS_SECRET:-DURESSD-FS-SECRET-$RUN_ID}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --disk)     DISK="$2";     shift 2 ;;
@@ -41,6 +49,7 @@ echo "  →  writing baseline to $OUTDIR/"
 
 # ── state capture ─────────────────────────────────────────────────────────────
 { echo "disk=$DISK"; echo "scenario=$SCENARIO"; echo "marker=$MARKER";
+  echo "carve_canary=$CARVE_CANARY"; echo "fs_secret=$FS_SECRET";
   echo "date=$(date -Is)"; } > "$OUTDIR/meta.txt"
 lsblk -f        "$DISK"            >"$OUTDIR/lsblk.txt"        2>/dev/null || true
 blkid                             >"$OUTDIR/blkid.txt"        2>/dev/null || true
@@ -74,24 +83,46 @@ if command -v duressd &>/dev/null; then
     duressd scan   >"$OUTDIR/duressd-scan.txt"   2>&1 || true
 fi
 
-# ── plant the marker in unencrypted regions (/boot and the ESP) ───────────────
+# ── plant canaries in the unencrypted boot region (/boot and the ESP) ─────────
+# (1) a plaintext marker  — raw-sector grep proves the region was scrubbed;
+# (2) a minimal GIF holding CARVE_CANARY — a carver positive control: foremost /
+#     photorec recover it trivially if /boot survives, so its ABSENCE from a full
+#     carve after the wipe is meaningful. GIF needs no length fields: header
+#     'GIF89a' + payload + trailer 00 3B, which both carvers key on.
 planted=""
 for mp in /boot /boot/efi /efi; do
     if mountpoint -q "$mp" 2>/dev/null; then
         if printf '%s\n' "$MARKER" >"$mp/.duressd-marker" 2>/dev/null; then
+            { printf 'GIF89a%s' "$CARVE_CANARY"; printf '\x00\x3b'; } \
+                >"$mp/.duressd-carve-bait.gif" 2>/dev/null || true
             sync; planted+="$mp "
         fi
     fi
 done
 if [[ -n "$planted" ]]; then
-    echo "  →  marker planted in: $planted"
+    echo "  →  marker + carve bait planted in: $planted"
 else
     echo "  ⚠  no /boot or ESP mountpoint found to plant the marker — the raw-sector"
     echo "     marker check in verify-wipe will be inconclusive for this run."
 fi
 
+# A known secret INSIDE the encrypted root. It is stored as ciphertext at rest, so
+# it is never visible to a raw grep (before OR after) — its job is to make the
+# "data unrecoverable" claim concrete: after the wipe the volume cannot be opened
+# (key destroyed), so this plaintext can never be produced again. Recorded so the
+# verifier can confirm it is absent from every carved file too.
+if printf 'duressd at-rest secret: %s\n' "$FS_SECRET" > /root/.duressd-fs-secret.txt 2>/dev/null; then
+    sync
+    echo "  →  at-rest secret written into the encrypted root (/root/.duressd-fs-secret.txt)"
+else
+    echo "  ⚠  could not write the at-rest secret into the encrypted root"
+fi
+
 echo
 echo "  ✔  baseline captured: $OUTDIR/"
 echo "     Next: image this disk (for restore), configure + trigger duressd,"
-echo "     boot a live USB, then run:"
-echo "       sudo bash tests/physical/verify-wipe.sh $DISK --baseline $OUTDIR --scenario $SCENARIO"
+echo "     boot a live USB, then run the FULL forensic verify (carve included):"
+echo "       sudo bash tests/physical/verify-wipe.sh $DISK --baseline $OUTDIR --scenario $SCENARIO --carve"
+echo
+echo "     IMPORTANT: copy $OUTDIR/ OFF this disk now (e.g. scp to another host) —"
+echo "     the wipe destroys it along with everything else, and the verifier needs it."

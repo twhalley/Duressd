@@ -9,25 +9,33 @@
 # hunts for.
 #
 # Options:
-#   --baseline DIR   compare against a baseline captured by baseline.sh
-#                    (enables the UEFI-NVRAM-entry and TPM checks)
+#   --baseline DIR   compare against a baseline captured by baseline.sh (enables
+#                    the NVRAM/TPM checks and loads the per-run canaries from it)
 #   --marker STR     plaintext marker to search raw sectors for
 #                    (default: DURESSD-PHYSICAL-TEST-MARKER)
+#   --carve          run a full foremost data-carve of the disk and fail if any
+#                    planted canary is recovered (slow; needs foremost)
 #   --scenario NAME  label for the report (grub-luks|sdboot-luks|qubes)
 #   --report FILE    also write the report to FILE (always printed to stdout)
 #   --quick          sample the disk for the marker instead of a full scan
+#
+# Env: DURESSD_VERIFY_LUKS_PASS  the real unlock passphrase — when set, the
+#      LUKS-key-destroyed check proves the CORRECT password no longer opens the
+#      volume (otherwise it probes with a throwaway).
 set -euo pipefail
 
 DISK=""; BASELINE=""; MARKER="DURESSD-PHYSICAL-TEST-MARKER"
-SCENARIO="unspecified"; REPORT=""; QUICK=0
+SCENARIO="unspecified"; REPORT=""; QUICK=0; CARVE=0
+CARVE_CANARY=""; FS_SECRET=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --baseline) BASELINE="$2"; shift 2 ;;
         --marker)   MARKER="$2";   shift 2 ;;
+        --carve)    CARVE=1;       shift ;;
         --scenario) SCENARIO="$2"; shift 2 ;;
         --report)   REPORT="$2";   shift 2 ;;
         --quick)    QUICK=1;       shift ;;
-        -h|--help)  sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,25p' "$0"; exit 0 ;;
         -*)         echo "unknown option: $1" >&2; exit 1 ;;
         *)          DISK="$1";     shift ;;
     esac
@@ -36,6 +44,14 @@ done
 [[ -n "$DISK" ]]    || { echo "usage: verify-wipe.sh <disk> [options]" >&2; exit 1; }
 [[ -b "$DISK" ]]    || { echo "not a block device: $DISK" >&2; exit 1; }
 [[ $EUID -eq 0 ]]   || { echo "must run as root" >&2; exit 1; }
+
+# Load the per-run canaries the baseline planted, so the marker/carve checks hunt
+# for THIS run's values (not just the default marker).
+if [[ -n "$BASELINE" && -f "$BASELINE/meta.txt" ]]; then
+    _bm="$(sed -n 's/^marker=//p'       "$BASELINE/meta.txt" | head -1)"; [[ -n "$_bm" ]] && MARKER="$_bm"
+    CARVE_CANARY="$(sed -n 's/^carve_canary=//p' "$BASELINE/meta.txt" | head -1)"
+    FS_SECRET="$(sed -n 's/^fs_secret=//p'       "$BASELINE/meta.txt" | head -1)"
+fi
 
 # ── result accumulation ───────────────────────────────────────────────────────
 declare -a ROWS=()
@@ -77,23 +93,30 @@ else
     record WARN "no-boot-fs" "filesystem signatures still present: $sig_found"
 fi
 
-# ── 3. plaintext marker absent from raw sectors (proves /boot + ESP scrubbed) ─
+# ── 3. cleartext canaries absent from raw sectors (proves /boot + ESP scrubbed) ─
+# Scan for every plaintext canary at once: the text marker AND the carve-bait's
+# payload (both live in the UNENCRYPTED boot region, so a surviving /boot leaves
+# them on the raw platter). The FS secret is NOT scanned here — it is stored as
+# ciphertext, so its absence from a raw grep is a property of encryption, not of
+# the wipe; the carve + LUKS-key checks below cover the encrypted data instead.
+grep_pats=(-e "$MARKER"); [[ -n "$CARVE_CANARY" ]] && grep_pats+=(-e "$CARVE_CANARY")
 if [[ "$QUICK" == 1 ]]; then
     hits=0
     for off in 0 $((1024*1024*1024)) $((8*1024*1024*1024)); do
-        dd if="$DISK" bs=1M skip=$((off/1024/1024)) count=512 status=none 2>/dev/null \
-            | LC_ALL=C grep -a -c -- "$MARKER" >/tmp/.m 2>/dev/null || true
-        hits=$(( hits + $(cat /tmp/.m 2>/dev/null || echo 0) ))
+        c="$(dd if="$DISK" bs=1M skip=$((off/1024/1024)) count=512 status=none 2>/dev/null \
+             | LC_ALL=C grep -a -c -F "${grep_pats[@]}" 2>/dev/null || true)"
+        hits=$(( hits + ${c:-0} ))
     done
     method="sampled (3×512 MiB windows)"
 else
-    hits="$(LC_ALL=C grep -a -c -- "$MARKER" "$DISK" 2>/dev/null || echo 0)"
+    hits="$(LC_ALL=C grep -a -c -F "${grep_pats[@]}" "$DISK" 2>/dev/null || true)"; hits="${hits:-0}"
     method="full-disk scan"
 fi
+npat=$(( ${#grep_pats[@]} / 2 ))
 if [[ "$hits" -eq 0 ]]; then
-    record PASS "marker-absent" "plaintext marker not found ($method)"
+    record PASS "marker-absent" "no cleartext canary found ($method, $npat pattern(s))"
 else
-    record FAIL "marker-absent" "plaintext marker found $hits time(s) ($method)"
+    record FAIL "marker-absent" "cleartext canary found $hits time(s) ($method)"
 fi
 
 # ── 4. UEFI NVRAM boot entries removed (needs baseline) ───────────────────────
@@ -138,6 +161,71 @@ if pt="$(blkid -o value -s PTTYPE "$DISK" 2>/dev/null)" && [[ -n "$pt" ]]; then
     record WARN "partition-table" "a $pt partition table is still present on $DISK"
 else
     record PASS "partition-table" "no partition table detected on $DISK"
+fi
+
+# ── 7. LUKS key destroyed — cryptsetup can no longer open the volume ──────────
+# The data area is AES ciphertext left in place (header mode); what makes it
+# unrecoverable is the keyslots being gone. Prove it directly: on the disk, every
+# surviving partition, and every LUKS device the baseline recorded, cryptsetup
+# must REFUSE to open. With DURESSD_VERIFY_LUKS_PASS set we feed the REAL unlock
+# passphrase, so a refusal means the correct password itself no longer works.
+luks_cands=("$DISK")
+while IFS= read -r p; do [[ -b "$p" ]] && luks_cands+=("$p"); done < <(parts_of)
+if [[ -n "$BASELINE" && -f "$BASELINE/luks-devices.txt" ]]; then
+    while IFS= read -r p; do [[ -b "$p" ]] && luks_cands+=("$p"); done < "$BASELINE/luks-devices.txt"
+fi
+probe_pass="${DURESSD_VERIFY_LUKS_PASS:-duressd-verify-probe}"
+opened=""; tested=0; declare -A _seen=()
+for dev in "${luks_cands[@]}"; do
+    [[ -b "$dev" ]] || continue
+    [[ -n "${_seen[$dev]:-}" ]] && continue
+    _seen["$dev"]=1; tested=$((tested+1))
+    if printf '%s' "$probe_pass" | cryptsetup luksOpen --test-passphrase "$dev" 2>/dev/null; then
+        opened+="$dev "
+    fi
+done
+pass_note="throwaway probe"; [[ -n "${DURESSD_VERIFY_LUKS_PASS:-}" ]] && pass_note="REAL unlock passphrase"
+if [[ -z "$opened" ]]; then
+    record PASS "luks-key-destroyed" "cryptsetup refused to open all $tested candidate(s) [$pass_note]"
+else
+    record FAIL "luks-key-destroyed" "cryptsetup OPENED: $opened — key material SURVIVED"
+fi
+
+# ── 8. full data-carve forensics (opt-in: --carve) ───────────────────────────
+# Reconstruct files from raw sectors with foremost and confirm NO planted canary
+# comes back — the carve-bait GIF (positive control: a good wipe makes it
+# unrecoverable) and the at-rest FS secret included. Spurious carves from
+# high-entropy ciphertext are expected and reported as a count, not a failure;
+# only a recovered CANARY fails the check.
+if [[ "$CARVE" == 1 ]]; then
+    if ! command -v foremost >/dev/null 2>&1; then
+        record WARN "data-carve" "foremost not installed — skipped (photorec is on the ISO for a manual carve)"
+    else
+        cdir="$(mktemp -d "${TMPDIR:-/tmp}/duressd-carve.XXXXXX")"
+        # Conservative, universally-valid foremost types (the bait GIF is covered).
+        foremost -t jpg,gif,png,pdf,zip,doc -i "$DISK" -o "$cdir/out" >/dev/null 2>&1 || true
+        if [[ ! -f "$cdir/out/audit.txt" ]]; then
+            # No audit.txt => foremost never actually ran (bad type, perms, etc.).
+            # Treat as inconclusive, NOT a pass — a silent no-op must not read green.
+            record WARN "data-carve" "foremost produced no output (carve did not run) — verify manually"
+            rm -rf "$cdir"
+        else
+            ncarved="$(find "$cdir/out" -type f ! -name audit.txt 2>/dev/null | wc -l | tr -d ' ')"
+            cpats=(-e "$MARKER"); [[ -n "$CARVE_CANARY" ]] && cpats+=(-e "$CARVE_CANARY")
+            [[ -n "$FS_SECRET" ]] && cpats+=(-e "$FS_SECRET")
+            hitfiles=""
+            while IFS= read -r hf; do [[ -n "$hf" ]] && hitfiles+="$(basename "$hf") "; done \
+                < <(LC_ALL=C grep -ralF "${cpats[@]}" "$cdir/out" 2>/dev/null)
+            rm -rf "$cdir"
+            if [[ -z "$hitfiles" ]]; then
+                record PASS "data-carve" "foremost recovered ${ncarved:-0} file(s); none held a planted canary"
+            else
+                record FAIL "data-carve" "canary recovered by carve in: $hitfiles — DATA SURVIVED"
+            fi
+        fi
+    fi
+else
+    record WARN "data-carve" "skipped (pass --carve for full foremost recovery)"
 fi
 
 # ── report ────────────────────────────────────────────────────────────────────
