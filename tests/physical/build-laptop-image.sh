@@ -73,6 +73,10 @@ COUNTDOWN="${WIPE_COUNTDOWN:-0}"
 #   full   — overwrite the entire disk. Slowest; no residual ciphertext.
 BOOT_WIPE_DEPTH="${BOOT_WIPE_DEPTH:-header}"
 case "$BOOT_WIPE_DEPTH" in header|traces|full) ;; *) echo "BOOT_WIPE_DEPTH must be header|traces|full" >&2; exit 1 ;; esac
+# Opt-in: show a live progress bar + ETA during the boot-hook wipe (otherwise the
+# silent 'Error: unable to access the disk' cover message). Reveals a wipe is running.
+BOOT_WIPE_SHOW_PROGRESS="${BOOT_WIPE_SHOW_PROGRESS:-false}"
+case "$BOOT_WIPE_SHOW_PROGRESS" in true|false) ;; *) echo "BOOT_WIPE_SHOW_PROGRESS must be true|false" >&2; exit 1 ;; esac
 KEYOUT="${OUT}.duress-key"
 
 # Unique dm-crypt mapping name for THIS build, so we never collide with — or
@@ -192,7 +196,7 @@ echo "  →  chroot: system config, users, bootloader, duressd config"
 # from the environment inside the chroot (arch-chroot inherits exported vars),
 # so passwords containing $, backticks, etc. can neither break the script nor
 # be injected into it.
-export USERNAME HOSTNAME USER_PASS DURESS_PASS ROOT_UUID CRYPTKEY WIPE_HW COUNTDOWN BOOT_WIPE_DEPTH
+export USERNAME HOSTNAME USER_PASS DURESS_PASS ROOT_UUID CRYPTKEY WIPE_HW COUNTDOWN BOOT_WIPE_DEPTH BOOT_WIPE_SHOW_PROGRESS
 arch-chroot "$MNT" /bin/bash -euo pipefail <<'CHROOT'
 ln -sf /usr/share/zoneinfo/UTC /etc/localtime; hwclock --systohc 2>/dev/null || true
 echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen; locale-gen
@@ -297,6 +301,7 @@ WIPE_BOOT_ARTIFACTS=true
 WIPE_HARDWARE_KEYS=$WIPE_HW
 WIPE_COUNTDOWN=$COUNTDOWN
 BOOT_WIPE_DEPTH=$BOOT_WIPE_DEPTH
+BOOT_WIPE_SHOW_PROGRESS=$BOOT_WIPE_SHOW_PROGRESS
 CFG
 chmod 0600 /etc/duressd/config
 
