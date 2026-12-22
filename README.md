@@ -91,7 +91,7 @@ wget -qO- https://raw.githubusercontent.com/twhalley/Duressd/main/install.sh | s
 
 When run this way `install.sh` detects that the `src/` tree is absent, downloads the full archive from GitHub automatically, and proceeds with the normal install. No separate bootstrap script needed.
 
-> ⚠️ **`curl … | sudo bash` runs unverified code as root** and defaults to the moving `main` branch — there is no signature/checksum check. For a security tool, prefer **clone-review-run** (below), or at least pin a **reviewed tag** rather than `main`: `curl -sSL …/<TAG>/install.sh | DURESSD_REF=<TAG> sudo bash` (the bootstrap downloads the archive for `$DURESSD_REF`).
+> ⚠️ **`curl … | sudo bash` runs unverified code as root** and defaults to the moving `main` branch — there is no signature/checksum check. For a security tool, prefer **clone-review-run** (below), or at least pin a **reviewed tag** (e.g. `v1.0.0`) rather than `main`: `curl -sSL …/<TAG>/install.sh | DURESSD_REF=<TAG> sudo bash` (the bootstrap downloads the archive for `$DURESSD_REF`). See the [releases page](https://github.com/twhalley/Duressd/releases) for tags.
 
 ### Manual install
 
@@ -1025,3 +1025,19 @@ The GitHub archive download was interrupted or the layout changed. Fall back to:
 ```bash
 git clone https://github.com/twhalley/Duressd.git && cd Duressd && sudo bash install.sh
 ```
+
+## Security
+
+Found a flaw where `duressd` behaves contrary to its documented guarantees (a
+wipe that fails to destroy data, fires without its trigger, or leaks the duress
+passphrase)? Please report it **privately** — see [SECURITY.md](SECURITY.md).
+Irreversible data loss from a correctly triggered wipe is the intended
+behaviour, not a vulnerability.
+
+## License
+
+Released under the [MIT License](LICENSE).
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
