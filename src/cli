@@ -344,7 +344,7 @@ cmd_status() {
     local result
     result=$(send_cmd "$CYN" STATUS) || return 1
 
-    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wrd="" wba="" whk="" wsb="" wcd=""
+    local state="" cfgd="" pt="" vdev="" olh="" wfd="" wrd="" wba="" whk="" wsb="" wcd="" wcp="" bsp=""
     for pair in $result; do
         case "${pair%%=*}" in
             state)                 state="${pair#*=}" ;;
@@ -358,6 +358,8 @@ cmd_status() {
             wipe_hardware_keys)    whk="${pair#*=}" ;;
             wipe_secureboot_keys)  wsb="${pair#*=}" ;;
             wipe_countdown)        wcd="${pair#*=}" ;;
+            wipe_countdown_pam)      wcp="${pair#*=}" ;;
+            boot_wipe_show_progress) bsp="${pair#*=}" ;;
         esac
     done
 
@@ -380,7 +382,9 @@ cmd_status() {
     printf '  %-30s %s\n' "Wipe Secure Boot keys:" "${wsb:-false}" >&2
     printf '  %-30s %s\n' "Tear down RAID arrays:"  "${wrd:-false}" >&2
     printf '  %-30s %s\n' "Wipe full device(s):"   "${wfd:-false}" >&2
-    printf '  %-30s %s\n' "Countdown (s):"         "${wcd:-0}" >&2
+    printf '  %-30s %s\n' "Countdown — local (s):"  "${wcd:-0}" >&2
+    printf '  %-30s %s\n' "Countdown — login/PAM (s):" "${wcp:-0}" >&2
+    printf '  %-30s %s\n' "Boot wipe progress bar:"  "${bsp:-false}" >&2
     _armed_triggers
     echo >&2
     _warn_pam_dryrun
@@ -546,11 +550,36 @@ cmd_configure() {
     fi
     echo >&2
 
-    local wipe_countdown
-    wipe_countdown=$(ask "Countdown before real wipe (seconds, 0 = disabled):               [0]: ")
-    [[ "$wipe_countdown" =~ ^[0-9]+$ ]] || wipe_countdown=0
-    if (( wipe_countdown > 0 )); then
-        good "A ${wipe_countdown}s countdown will run before each wipe — disconnect to abort"
+    echo >&2
+    info "Countdown + on-screen warning before the wipe runs — a grace window so an"
+    info "accidental or coerced trigger can still be stopped. The local trigger's"
+    info "countdown is abortable (Ctrl-C); the login (PAM) one is a committed delay"
+    info "(cut power to abort). The boot-time LUKS wipe always fires immediately."
+    local show_warnings
+    show_warnings=$(yn_bool "$(ask \
+        "Show a countdown + warning before the wipe?                         [Y/n]: ")" y)
+    local wipe_countdown=0 wipe_countdown_pam=0
+    if [[ "$show_warnings" == true ]]; then
+        wipe_countdown=$(ask "  Local 'duressd trigger' countdown — abortable (seconds):       [10]: ")
+        [[ "$wipe_countdown" =~ ^[0-9]+$ ]] || wipe_countdown=10
+        wipe_countdown_pam=$(ask "  Login (PAM) duress countdown — committed (seconds):            [10]: ")
+        [[ "$wipe_countdown_pam" =~ ^[0-9]+$ ]] || wipe_countdown_pam=10
+        good "Warnings ON — local ${wipe_countdown}s (Ctrl-C aborts), login ${wipe_countdown_pam}s (committed)."
+    else
+        info "Warnings OFF — a verified duress passphrase wipes immediately and silently."
+    fi
+    echo >&2
+
+    local boot_show_progress
+    boot_show_progress=$(yn_bool "$(ask \
+        "Show a progress bar during the boot-time disk wipe?  reveals wipe   [y/N]: ")")
+    if [[ "$boot_show_progress" == true ]]; then
+        warn "  The boot wipe shows a live progress bar + ETA — visible to anyone"
+        warn "  watching. (Default: a silent 'unable to access the disk' message that"
+        warn "  gives no hint a wipe is running.) Takes effect at the next initramfs"
+        warn "  rebuild (duressd install-luks-trigger, or a kernel/mkinitcpio update)."
+    else
+        info "  Boot wipe stays silent (recommended) — no hint that a wipe is running."
     fi
 
     echo >&2
@@ -566,6 +595,8 @@ cmd_configure() {
         "$wipe_hardware_keys" \
         "$wipe_secureboot_keys" \
         "$wipe_raid" \
+        "$wipe_countdown_pam" \
+        "$boot_show_progress" \
         ${cur_arg[@]+"${cur_arg[@]}"} || return
 
     echo >&2
@@ -705,15 +736,17 @@ cmd_trigger() {
 #   3. stdin                    (first line)
 # Requires root: the control socket is root-only.
 cmd_trigger_remote() {
-    local passfile="" pass="" dry=false
+    local passfile="" pass="" dry=false mode=remote
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --passphrase-file) passfile="$2"; shift 2 ;;
             --dry-run)         dry=true; shift ;;
+            --pam)             mode=pam; shift ;;   # login (PAM) trigger: its own committed countdown
             -h|--help)
-                echo "usage: duressd trigger-remote [--passphrase-file FILE] [--dry-run]" >&2
+                echo "usage: duressd trigger-remote [--passphrase-file FILE] [--dry-run] [--pam]" >&2
                 echo "  passphrase from --passphrase-file, \$DURESSD_PASS, or stdin" >&2
                 echo "  --dry-run  preview the wipe over SSH without touching anything" >&2
+                echo "  --pam      login (PAM) trigger — uses the PAM countdown, committed" >&2
                 return 0 ;;
             *) shift ;;
         esac
@@ -728,9 +761,10 @@ cmd_trigger_remote() {
     if [[ "$dry" == true ]]; then
         send_cmd "$GRN" TRIGGER_DRYRUN "$(b64 "$pass")"
     else
-        # 'remote' mode: a network blip during the countdown must NOT abort the
-        # wipe (unlike the interactive trigger, where Ctrl-C/disconnect aborts).
-        send_cmd "$RED" TRIGGER "$(b64 "$pass")" remote
+        # 'remote'/'pam' mode: a network blip (remote) or detached login (pam) during
+        # the countdown must NOT abort the wipe — unlike the interactive trigger,
+        # where Ctrl-C/disconnect aborts. --pam selects WIPE_COUNTDOWN_PAM.
+        send_cmd "$RED" TRIGGER "$(b64 "$pass")" "$mode"
     fi
 }
 
@@ -1003,13 +1037,15 @@ cmd_install_luks_trigger() {
     # BOOT_WIPE_DEPTH from the config). header = fastest (luksErase + header + tables);
     # traces = default (also head+tail scrub of every non-encrypted region — all OS
     # traces gone, fast); full = overwrite the whole disk (slowest).
-    local depth="${DURESSD_BOOT_WIPE_DEPTH:-traces}" action=install
+    local depth="${DURESSD_BOOT_WIPE_DEPTH:-traces}" action=install show_progress=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --depth)     depth="${2:-}"; shift 2 ;;
-            --depth=*)   depth="${1#*=}"; shift ;;
-            --uninstall) action=uninstall; shift ;;
-            -h|--help) echo "usage: duressd install-luks-trigger [--depth header|traces|full] [--uninstall]" >&2; return 0 ;;
+            --depth)            depth="${2:-}"; shift 2 ;;
+            --depth=*)          depth="${1#*=}"; shift ;;
+            --show-progress)    show_progress=true; shift ;;
+            --no-show-progress) show_progress=false; shift ;;
+            --uninstall)        action=uninstall; shift ;;
+            -h|--help) echo "usage: duressd install-luks-trigger [--depth header|traces|full] [--show-progress|--no-show-progress] [--uninstall]" >&2; return 0 ;;
             *)         bad "unknown option: $1"; return 1 ;;
         esac
     done
@@ -1089,6 +1125,19 @@ cmd_install_luks_trigger() {
         chmod 0600 "$cfgfile"
     fi
     good "Boot wipe depth: ${depth}"
+    # Optionally set the boot-hook progress-bar flag. Leave the config's existing
+    # value alone when neither --show-progress nor --no-show-progress was given, so a
+    # prior `duressd configure` choice persists across a plain re-install.
+    if [[ -n "$show_progress" ]]; then
+        if grep -qE '^BOOT_WIPE_SHOW_PROGRESS=' "$cfgfile" 2>/dev/null; then
+            sed -i -E "s/^BOOT_WIPE_SHOW_PROGRESS=.*/BOOT_WIPE_SHOW_PROGRESS=$show_progress/" "$cfgfile"
+        else
+            printf 'BOOT_WIPE_SHOW_PROGRESS=%s\n' "$show_progress" >> "$cfgfile"
+        fi
+        [[ "$show_progress" == true ]] \
+            && good "Boot wipe progress bar: ON (visible during the boot-time wipe)" \
+            || good "Boot wipe progress bar: OFF (silent cover message)"
+    fi
     [[ -f "$src/duress-install-hook" && -f "$src/duress-runtime-hook" ]] \
         || { bad "hook templates not found in $src"; return 1; }
 

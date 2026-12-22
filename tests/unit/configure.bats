@@ -80,3 +80,48 @@ b64() { printf '%s' "$1" | base64 -w0; }
     assert_output_contains "only a custom passphrase"
     [ ! -f "$DURESSD_CFGDIR/config" ]
 }
+
+# ── per-path countdown + boot-progress flag (argv[10]=countdown_pam, [11]=boot_progress) ─
+@test "cmd_configure writes WIPE_COUNTDOWN_PAM and BOOT_WIPE_SHOW_PROGRESS" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" true false 10 true false false true 15 true )
+    run cmd_configure
+    assert_ok
+    run cat "$DURESSD_CFGDIR/config"
+    assert_output_contains "WIPE_COUNTDOWN=10"
+    assert_output_contains "WIPE_COUNTDOWN_PAM=15"
+    assert_output_contains "BOOT_WIPE_SHOW_PROGRESS=true"
+}
+
+@test "cmd_configure: WIPE_COUNTDOWN_PAM defaults to the local countdown when omitted" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" true false 8 true false false true )
+    run cmd_configure
+    assert_ok
+    run cat "$DURESSD_CFGDIR/config"
+    assert_output_contains "WIPE_COUNTDOWN=8"
+    assert_output_contains "WIPE_COUNTDOWN_PAM=8"
+    assert_output_contains "BOOT_WIPE_SHOW_PROGRESS=false"
+}
+
+@test "cmd_configure rejects a non-numeric PAM countdown" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" true false 10 true false false true "x[9]" true )
+    run cmd_configure
+    assert_fail
+    assert_output_contains "Invalid PAM countdown"
+}
+
+@test "cmd_configure rejects a non-boolean boot-progress flag" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" true false 10 true false false true 10 maybe )
+    run cmd_configure
+    assert_fail
+    assert_output_contains "Invalid boot-progress"
+}
+
+@test "cmd_status reports wipe_countdown_pam and boot_wipe_show_progress" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" true false 10 true false false true 15 true )
+    run cmd_configure
+    assert_ok
+    run cmd_status
+    assert_output_contains "wipe_countdown=10"
+    assert_output_contains "wipe_countdown_pam=15"
+    assert_output_contains "boot_wipe_show_progress=true"
+}

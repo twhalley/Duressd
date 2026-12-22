@@ -421,7 +421,7 @@ _real_daemon() {
 @test "configure e2e custom: the daemon stores exactly the options chosen" {
     export STUB_LSBLK_NAME=/dev/fake1 STUB_LUKS_DEVICES=/dev/fake1
     PASS_Q=( "Strongpass123" "Strongpass123" ); _cfg_stubs; _real_daemon
-    ask() { case "$1" in *Choice*) printf 2 ;; *Countdown*) printf 7 ;; *"Phase 1.5"*) printf y ;; *) printf n ;; esac; }
+    ask() { case "$1" in *Choice*) printf 2 ;; *"before the wipe"*) printf y ;; *abortable*) printf 7 ;; *committed*) printf 7 ;; *"Phase 1.5"*) printf y ;; *) printf n ;; esac; }
     run cmd_configure
     assert_ok
     run cat "$DURESSD_CFGDIR/config"
@@ -437,7 +437,7 @@ _real_daemon() {
 @test "configure e2e luks: the daemon stores exactly the options chosen" {
     export STUB_LSBLK_NAME=/dev/fake1 STUB_LUKS_DEVICES=/dev/fake1 STUB_VERIFY_OK_DEVICES=/dev/fake1
     PASS_Q=( "my-luks-pass" ); _cfg_stubs; _real_daemon
-    ask() { case "$1" in *Choice*) printf 1 ;; *Countdown*) printf 7 ;; *"Phase 1.5"*) printf y ;; *) printf n ;; esac; }
+    ask() { case "$1" in *Choice*) printf 1 ;; *"before the wipe"*) printf y ;; *abortable*) printf 7 ;; *committed*) printf 7 ;; *"Phase 1.5"*) printf y ;; *) printf n ;; esac; }
     run cmd_configure
     assert_ok
     run cat "$DURESSD_CFGDIR/config"

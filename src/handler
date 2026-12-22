@@ -84,7 +84,8 @@ load_config() {
         case "$key" in
             CONFIGURED|PASSWORD_TYPE|VERIFY_DEVICE|OVERWRITE_LUKS_HEADER|\
             WIPE_FULL_DEVICE|WIPE_RAID|WIPE_BOOT_ARTIFACTS|WIPE_HARDWARE_KEYS|\
-            WIPE_COUNTDOWN|WIPE_SECUREBOOT_KEYS)
+            WIPE_COUNTDOWN|WIPE_COUNTDOWN_PAM|WIPE_SECUREBOOT_KEYS|\
+            BOOT_WIPE_SHOW_PROGRESS)
                 printf -v "$key" '%s' "$val" ;;
         esac
     done < "$CFGFILE"
@@ -1196,6 +1197,7 @@ cmd_status() {
     local state configured=false
     local password_type=none verify_device="" overwrite=false
     local wipe_full=false wipe_raid=false wipe_boot=false wipe_hw=false wipe_sb=false countdown=0
+    local countdown_pam=0 boot_progress=false
     state=$(get_state)
 
     if load_config 2>/dev/null; then
@@ -1209,6 +1211,8 @@ cmd_status() {
         wipe_hw="${WIPE_HARDWARE_KEYS:-false}"
         wipe_sb="${WIPE_SECUREBOOT_KEYS:-false}"
         countdown="${WIPE_COUNTDOWN:-0}"
+        countdown_pam="${WIPE_COUNTDOWN_PAM:-$countdown}"
+        boot_progress="${BOOT_WIPE_SHOW_PROGRESS:-false}"
     fi
 
     ok "state=${state}" \
@@ -1221,12 +1225,15 @@ cmd_status() {
        "wipe_boot_artifacts=${wipe_boot}" \
        "wipe_hardware_keys=${wipe_hw}" \
        "wipe_secureboot_keys=${wipe_sb}" \
-       "wipe_countdown=${countdown}"
+       "wipe_countdown=${countdown}" \
+       "wipe_countdown_pam=${countdown_pam}" \
+       "boot_wipe_show_progress=${boot_progress}"
 }
 
 cmd_configure() {
     # argv: b64(luks_pass) b64(type) b64(duress_pass) overwrite wipe_full countdown
-    #       wipe_boot wipe_hw wipe_sb wipe_raid [b64(current_passphrase)]
+    #       wipe_boot wipe_hw wipe_sb wipe_raid countdown_pam boot_show_progress
+    #       [b64(current_passphrase)]
     local luks_pass password_type duress_pass overwrite wipe_full countdown wipe_boot
     luks_pass=$(printf '%s'     "${argv[0]}" | base64 -d)
     password_type=$(printf '%s' "${argv[1]}" | base64 -d)
@@ -1236,8 +1243,10 @@ cmd_configure() {
     countdown="${argv[5]}"
     wipe_boot="${argv[6]:-false}"
     local wipe_hw="${argv[7]:-false}"
-    local wipe_sb="${argv[8]:-false}"      # Secure Boot key wipe (opt-in)
-    local wipe_raid="${argv[9]:-false}"    # RAID teardown as its own phase (Phase 2.5)
+    local wipe_sb="${argv[8]:-false}"               # Secure Boot key wipe (opt-in)
+    local wipe_raid="${argv[9]:-false}"             # RAID teardown as its own phase (Phase 2.5)
+    local countdown_pam="${argv[10]:-$countdown}"   # login (PAM) countdown; defaults to the local one
+    local boot_show_progress="${argv[11]:-false}"   # boot-hook live progress bar (opt-in)
 
     # Validate inputs from the (root-only) socket defensively. password_type is an
     # allowlist — this both rejects garbage and blocks a newline smuggled through
@@ -1249,17 +1258,19 @@ cmd_configure() {
         *) die "Invalid password type (expected 'luks' or 'custom')" ;;
     esac
     [[ "$countdown" =~ ^[0-9]+$ ]] || die "Invalid countdown (must be a non-negative integer)"
+    [[ "$countdown_pam" =~ ^[0-9]+$ ]] || die "Invalid PAM countdown (must be a non-negative integer)"
+    case "$boot_show_progress" in true|false) ;; *) die "Invalid boot-progress flag (expected 'true' or 'false')" ;; esac
 
     # RE-AUTHORIZATION: overwriting an EXISTING config must prove knowledge of the
     # CURRENT passphrase — otherwise CONFIGURE could silently re-key the oracle to
     # an attacker-chosen passphrase, bypassing CHANGE_PASSPHRASE's old-passphrase
     # check. First-time setup (no existing config) needs no auth. The current
-    # passphrase is the optional trailing arg (argv[10], base64); load_config
+    # passphrase is the optional trailing arg (argv[12], base64); load_config
     # populates the OLD config that verify_passphrase then checks against.
     if load_config 2>/dev/null && [[ "${CONFIGURED:-false}" == true ]]; then
         local cur_pass=""
-        [[ "${#argv[@]}" -ge 11 && -n "${argv[10]:-}" ]] \
-            && cur_pass=$(printf '%s' "${argv[10]}" | base64 -d)
+        [[ "${#argv[@]}" -ge 13 && -n "${argv[12]:-}" ]] \
+            && cur_pass=$(printf '%s' "${argv[12]}" | base64 -d)
         [[ -n "$cur_pass" ]] \
             || die "Already configured — reconfiguring requires the current passphrase (or unconfigure first)"
         verify_passphrase "$cur_pass" \
@@ -1318,6 +1329,8 @@ WIPE_BOOT_ARTIFACTS=${wipe_boot}
 WIPE_HARDWARE_KEYS=${wipe_hw}
 WIPE_SECUREBOOT_KEYS=${wipe_sb}
 WIPE_COUNTDOWN=${countdown}
+WIPE_COUNTDOWN_PAM=${countdown_pam}
+BOOT_WIPE_SHOW_PROGRESS=${boot_show_progress}
 EOF
     chmod 0600 "$CFGFILE"
 
@@ -1518,18 +1531,28 @@ run_trigger() {
     verify_passphrase "$pass" || die "Passphrase incorrect"
     acquire_lock
 
-    # Optional countdown. INTERACTIVE: a client disconnect (Ctrl-C) aborts before
-    # any damage — printf returns non-zero on a closed socket and `|| exit 0`
-    # catches it. REMOTE: the ability to invoke trigger-remote WAS the
-    # authorization, so a network blip must NOT cancel the wipe — ignore write
-    # failures and keep counting down.
-    local countdown="${WIPE_COUNTDOWN:-0}"
+    # Optional countdown, with per-path speed + abort semantics:
+    #   local (interactive) — WIPE_COUNTDOWN; a client disconnect (Ctrl-C) aborts
+    #       before any damage: printf returns non-zero on the closed socket and
+    #       `|| exit 0` catches it.
+    #   remote (trigger-remote over SSH) — WIPE_COUNTDOWN; COMMITTED: the ability to
+    #       invoke trigger-remote WAS the authorization, so a network blip must NOT
+    #       cancel the wipe — ignore write failures and keep counting down.
+    #   pam (duress passphrase at login) — WIPE_COUNTDOWN_PAM; COMMITTED: pam_exec
+    #       fires it detached (setsid -f </dev/null), so there is no TTY to Ctrl-C;
+    #       the countdown is a grace delay (cut power to abort), not a prompt.
+    local countdown committed=0 clabel="$mode"
+    case "$mode" in
+        remote) countdown="${WIPE_COUNTDOWN:-0}";                       committed=1; clabel="remote" ;;
+        pam)    countdown="${WIPE_COUNTDOWN_PAM:-${WIPE_COUNTDOWN:-0}}"; committed=1; clabel="login"  ;;
+        *)      countdown="${WIPE_COUNTDOWN:-0}";                       committed=0 ;;
+    esac
     if (( countdown > 0 )); then
         local i
-        if [[ "$mode" == remote ]]; then
-            prog 1 "Countdown — remote trigger (will NOT abort on disconnect)"
+        if (( committed )); then
+            prog 1 "Countdown — ${clabel} trigger (will NOT abort)"
             for (( i=countdown; i>0; i-- )); do
-                printf 'PROGRESS\t2\tWiping in %ds (remote — committed)\n' "$i" 2>/dev/null || true
+                printf 'PROGRESS\t2\tWiping in %ds (%s — committed)\n' "$i" "$clabel" 2>/dev/null || true
                 sleep 1
             done
         else

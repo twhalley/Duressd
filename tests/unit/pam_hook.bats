@@ -39,7 +39,7 @@ _wait_record() { local i; for i in $(seq 1 50); do [ -s "$RECORD" ] && return 0;
 @test "pam-duress fires trigger-remote with the password in \$DURESSD_PASS (not argv)" {
     printf '%s' 'sup3r-secret-pin' | bash "$HOOK"    # NB: NO trailing newline
     _wait_record || { echo "trigger never fired:"; cat "$RECORD"; return 1; }
-    grep -q 'ARGS=\[trigger-remote\]'   "$RECORD"    # locked to trigger-remote
+    grep -q 'ARGS=\[trigger-remote --pam\]' "$RECORD"  # locked to trigger-remote --pam (login countdown)
     grep -q 'PASS=\[sup3r-secret-pin\]' "$RECORD"    # password delivered via env
     # …and the password must NEVER appear as a command argument (process-list leak)
     ! grep -q 'ARGS=\[.*sup3r-secret-pin' "$RECORD"
@@ -55,7 +55,7 @@ _wait_record() { local i; for i in $(seq 1 50); do [ -s "$RECORD" ] && return 0;
     printf 'DURESSD_PAM_DRYRUN=1\n' >> "$DURESSD_CFGDIR/trigger.env"
     printf '%s' 'test-pin' | bash "$HOOK"
     _wait_record || { echo "trigger never fired"; return 1; }
-    grep -q 'ARGS=\[trigger-remote --dry-run\]' "$RECORD"   # dry-run flag forwarded
+    grep -q 'ARGS=\[trigger-remote --dry-run --pam\]' "$RECORD"   # dry-run flag forwarded (+ --pam)
     grep -q 'PASS=\[test-pin\]' "$RECORD"                    # still via env, not argv
 }
 

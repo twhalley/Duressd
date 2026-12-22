@@ -42,6 +42,17 @@ expect_b64() { printf '%s' "$1" | base64 -w0; }
     ! grep -qE "[[:space:]]TRIGGER $(expect_b64 s3cret)" "$SENT"
 }
 
+@test "trigger-remote (plain) sends the committed remote mode" {
+    printf '%s\n' "s3cret" | cmd_trigger_remote
+    grep -q "TRIGGER $(expect_b64 s3cret) remote" "$SENT"
+}
+
+@test "trigger-remote --pam sends the pam mode (login countdown)" {
+    printf '%s\n' "s3cret" | cmd_trigger_remote --pam
+    grep -q "TRIGGER $(expect_b64 s3cret) pam" "$SENT"
+    ! grep -q "TRIGGER $(expect_b64 s3cret) remote" "$SENT"
+}
+
 @test "trigger-remote fails with no passphrase source" {
     run cmd_trigger_remote </dev/null
     assert_fail

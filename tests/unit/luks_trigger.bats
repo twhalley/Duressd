@@ -88,6 +88,39 @@ teardown() { teardown_stubs; }
     assert_output_contains "must be header|traces|full"
 }
 
+# ── boot progress bar flag (BOOT_WIPE_SHOW_PROGRESS) ──────────────────────────
+@test "--show-progress records BOOT_WIPE_SHOW_PROGRESS=true" {
+    run cmd_install_luks_trigger --show-progress
+    assert_ok
+    run grep -E '^BOOT_WIPE_SHOW_PROGRESS=true$' "$DURESSD_CFGDIR/config"
+    assert_ok
+}
+
+@test "--no-show-progress records BOOT_WIPE_SHOW_PROGRESS=false" {
+    run cmd_install_luks_trigger --no-show-progress
+    assert_ok
+    run grep -E '^BOOT_WIPE_SHOW_PROGRESS=false$' "$DURESSD_CFGDIR/config"
+    assert_ok
+}
+
+@test "without --show-progress an existing BOOT_WIPE_SHOW_PROGRESS is left untouched" {
+    printf 'CONFIGURED=true\nBOOT_WIPE_SHOW_PROGRESS=true\n' > "$DURESSD_CFGDIR/config"
+    run cmd_install_luks_trigger            # no progress flag given
+    assert_ok
+    run grep -E '^BOOT_WIPE_SHOW_PROGRESS=true$' "$DURESSD_CFGDIR/config"
+    assert_ok                               # prior choice preserved
+}
+
+@test "--show-progress REPLACES an existing flag line (no duplicate)" {
+    printf 'CONFIGURED=true\nBOOT_WIPE_SHOW_PROGRESS=false\n' > "$DURESSD_CFGDIR/config"
+    run cmd_install_luks_trigger --show-progress
+    assert_ok
+    run bash -c "grep -c '^BOOT_WIPE_SHOW_PROGRESS=' '$DURESSD_CFGDIR/config'"
+    assert_output_contains "1"
+    run grep -E '^BOOT_WIPE_SHOW_PROGRESS=true$' "$DURESSD_CFGDIR/config"
+    assert_ok
+}
+
 # ── uninstall ─────────────────────────────────────────────────────────────────
 @test "--uninstall removes 'duress' from HOOKS wherever it sits + deletes the hook files" {
     # duress placed in the MIDDLE (not next to encrypt) — position-independent removal.
