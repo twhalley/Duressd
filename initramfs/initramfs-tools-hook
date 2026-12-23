@@ -1,0 +1,71 @@
+#!/bin/sh
+# shellcheck shell=dash
+# duressd — Debian/Ubuntu initramfs-tools build hook. UNVALIDATED: validate on a
+# real Debian/Ubuntu boot (in a VM) before relying on it.
+#
+# Installed at /etc/initramfs-tools/hooks/duress; run by `update-initramfs` to
+# bake the duress keyscript, the shared boot-wipe core, the Argon2id oracle, and
+# the depth/progress flags into the initramfs, so a crypttab `keyscript=` can run
+# the duress check at boot. Mirrors the Arch mkinitcpio build hook.
+# Fail-safe: with the oracle absent nothing is baked (no armed trigger).
+PREREQ="cryptroot"
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+# shellcheck disable=SC1091
+. /usr/share/initramfs-tools/hook-functions
+
+CFGDIR="${DURESSD_CFGDIR:-/etc/duressd}"
+KEYSCRIPT="${DURESSD_KEYSCRIPT:-/lib/cryptsetup/scripts/duress}"
+LIB="${DURESSD_BOOT_LIB:-/usr/local/lib/duressd/initramfs/duress-boot-lib}"
+
+# The oracle gates everything: no oracle → no armed trigger (fail safe).
+if [ ! -f "$CFGDIR/passphrase.luks" ]; then
+    echo "duress: $CFGDIR/passphrase.luks not found — boot duress trigger NOT armed" >&2
+    exit 0
+fi
+
+# Binaries the keyscript + shared core need at boot.
+copy_exec /sbin/cryptsetup >/dev/null 2>&1 || copy_exec "$(command -v cryptsetup)" >/dev/null 2>&1
+copy_exec /bin/dd >/dev/null 2>&1          || copy_exec "$(command -v dd)" >/dev/null 2>&1
+for b in poweroff stty sync; do
+    p="$(command -v "$b" 2>/dev/null)"
+    [ -n "$p" ] && copy_exec "$p" >/dev/null 2>&1
+done
+
+# Shared core + oracle + keyscript.
+[ -f "$LIB" ] && copy_file script "$LIB" /duress-boot-lib
+copy_file config "$CFGDIR/passphrase.luks" /duress-oracle.luks
+[ -f "$KEYSCRIPT" ] && copy_exec "$KEYSCRIPT" "$KEYSCRIPT"
+
+# Boot-wipe depth, baked for the keyscript (root isn't mounted at boot, so it
+# can't read the config then). BOOT_WIPE_DEPTH from the config — same keys as the
+# Arch build hook.
+depth=traces
+if [ -f "$CFGDIR/config" ]; then
+    while IFS= read -r line; do
+        case "$line" in
+            BOOT_WIPE_DEPTH=header|BOOT_WIPE_DEPTH=fast) depth=header ;;
+            BOOT_WIPE_DEPTH=traces)                      depth=traces ;;
+            BOOT_WIPE_DEPTH=full)                        depth=full ;;
+        esac
+    done < "$CFGDIR/config"
+fi
+tmp="$(mktemp)"; printf '%s\n' "$depth" > "$tmp"; copy_file config "$tmp" /duress-wipe-depth; rm -f "$tmp"
+
+# Boot-wipe progress display (opt-in). BOOT_WIPE_SHOW_PROGRESS=true shows a live
+# progress bar + ETA during the depth wipe instead of the silent cover message.
+show=false
+if [ -f "$CFGDIR/config" ]; then
+    while IFS= read -r line; do
+        case "$line" in
+            BOOT_WIPE_SHOW_PROGRESS=true|BOOT_WIPE_SHOW_PROGRESS=1|BOOT_WIPE_SHOW_PROGRESS=yes) show=true ;;
+            BOOT_WIPE_SHOW_PROGRESS=false|BOOT_WIPE_SHOW_PROGRESS=0|BOOT_WIPE_SHOW_PROGRESS=no) show=false ;;
+        esac
+    done < "$CFGDIR/config"
+fi
+tmp="$(mktemp)"; printf '%s\n' "$show" > "$tmp"; copy_file config "$tmp" /duress-show-progress; rm -f "$tmp"
+
+exit 0
