@@ -268,6 +268,14 @@ cmd_install() {
         step "Installing initramfs hook templates to $LIBDIR/initramfs/"
         install -Dm644 "${_dir}/initramfs/duress-install-hook" "$LIBDIR/initramfs/duress-install-hook"
         install -Dm755 "${_dir}/initramfs/duress-runtime-hook" "$LIBDIR/initramfs/duress-runtime-hook"
+        # Shared boot-wipe core (single audited copy), sourced by every integration.
+        install -Dm644 "${_dir}/initramfs/duress-boot-lib"     "$LIBDIR/initramfs/duress-boot-lib"
+        # Debian/Ubuntu (initramfs-tools) templates — used by install-luks-trigger
+        # on a system with update-initramfs and no mkinitcpio.
+        [[ -f "${_dir}/initramfs/duress-keyscript" ]] && \
+            install -Dm755 "${_dir}/initramfs/duress-keyscript" "$LIBDIR/initramfs/duress-keyscript"
+        [[ -f "${_dir}/initramfs/initramfs-tools-hook" ]] && \
+            install -Dm755 "${_dir}/initramfs/initramfs-tools-hook" "$LIBDIR/initramfs/initramfs-tools-hook"
         # These are only templates: an already-installed boot trigger keeps running
         # the old hook until it is installed again and the initramfs rebuilt.
         local _ic="${DURESSD_INITCPIO_HOOKS:-/etc/initcpio/hooks}/duress"
