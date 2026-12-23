@@ -757,6 +757,15 @@ The double `--force` bypasses systemd's graceful shutdown sequence, which would 
 | PAM login trigger armed? | `DURESSD_PAM_DRYRUN=1` in `trigger.env` **disarms** the login trigger (preview-only); `status`/`health` warn loudly when it is set |
 | SIGPIPE / client disconnect | `trap '' SIGPIPE` in handler ensures a client crash never leaves the daemon in an inconsistent state. During countdown, `printf || exit 0` aborts a wipe if the client disconnects |
 
+### Deniability & discoverability
+
+duressd is a **wipe mechanism, not a hidden feature** — this is a deliberate part of the threat model, not an oversight.
+
+- **What duressd promises:** on a correct trigger it makes the encrypted data cryptographically unrecoverable (Phase 1, `luksErase`) — fast, and before any slow overwrite completes, so the guarantee holds even if power is cut mid-wipe.
+- **What it does *not* promise:** that an adversary cannot tell it is installed. Anyone who images the disk *before* a trigger can see the `duressd` binary, the `duressd.service` unit, `/etc/duressd/`, the shell aliases, and — if the boot trigger is armed — the initramfs hook and the oracle file. From that they can infer that a duress passphrase exists, which may change how they coerce you.
+- **No plausible deniability.** If your threat model requires that an adversary not *know* a duress capability exists, duressd does not provide that — a hidden-volume / deniable-wipe design is a different tool.
+- **`traces` depth leaves encrypted data as keyless high-entropy bytes** — an examiner can still tell that an encrypted volume of size X existed and was crypto-erased. Use `--depth full` to erase that evidence too. See the boot trigger's [security notes](#triggering-via-luks-passphrase-at-boot) for the per-depth detail.
+
 ---
 
 ## Testing
@@ -1025,6 +1034,29 @@ The GitHub archive download was interrupted or the layout changed. Fall back to:
 ```bash
 git clone https://github.com/twhalley/Duressd.git && cd Duressd && sudo bash install.sh
 ```
+
+## Contributing
+
+`main` is protected — changes land through a pull request, never a direct push.
+
+- **Pull request required.** No direct pushes to `main`; force-pushes and branch deletion are blocked.
+- **Signed commits required.** Every commit must carry a valid signature (`git config commit.gpgsign true`).
+- **CI must pass.** The `lint + unit tests` check is required. Run it locally before pushing:
+  ```bash
+  make test     # shellcheck + bats unit tests — no root needed
+  ```
+  The loop-device integration job is advisory (it has a known udev-reassembly flake on shared runners) and is **not** a required check.
+- Don't break the wipe-engine invariants — see [docs/PORTING.md](docs/PORTING.md#invariants-a-port-must-not-break).
+
+## Portability
+
+duressd's runtime triggers and wipe engine run on any systemd distribution; the boot trigger, the update-survival guard, and packaging are currently Arch-specific. See **[docs/PORTING.md](docs/PORTING.md)** for the full port map (Debian/Ubuntu via initramfs-tools, Fedora via dracut) and the suggested order.
+
+## Related work
+
+I also proposed and implemented the same **crypto-erase-first** duress wipe for **Tails** — a root D-Bus daemon (`org.boum.tails.Duress`) plus a Persistent Storage UI that erases persistent storage (and, optionally, the whole Tails USB) when a duress passphrase is entered, with a non-destructive test mode and the same `luksErase`-first guarantee duressd uses (merge request `!2828`). It was closed as a duplicate of Tails' long-standing request `#6582`.
+
+- **Tails #21533 — Duress wipe (emergency erasure of persistent storage):** <https://gitlab.tails.net/tails/tails/-/work_items/21533>
 
 ## Security
 
