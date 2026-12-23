@@ -305,6 +305,9 @@ cmd_install() {
 
     step "Installing systemd unit"
     install -Dm0644 "$SYSTEMD_SRC/duressd.service" "$UNITDIR/duressd.service"
+    # Periodic health / boot-trigger drift check (oneshot service + daily timer).
+    install -Dm0644 "$SYSTEMD_SRC/duressd-health.service" "$UNITDIR/duressd-health.service"
+    install -Dm0644 "$SYSTEMD_SRC/duressd-health.timer"   "$UNITDIR/duressd-health.timer"
 
     step "Creating config directory $CFGDIR/"
     if [[ $EUID -eq 0 ]]; then
@@ -316,6 +319,9 @@ cmd_install() {
     step "Enabling and starting duressd.service"
     systemctl daemon-reload
     systemctl enable --now duressd.service
+    step "Enabling the daily health / drift check timer"
+    systemctl enable --now duressd-health.timer 2>/dev/null \
+        || warn "could not enable duressd-health.timer (non-fatal)"
 
     echo
     good "Installation complete"
@@ -364,10 +370,12 @@ cmd_uninstall() {
     fi
 
     step "Stopping and disabling duressd.service"
+    systemctl disable --now duressd-health.timer 2>/dev/null || true
     systemctl disable --now duressd.service 2>/dev/null || true
 
     step "Removing systemd unit"
     rm -f "$UNITDIR/duressd.service"
+    rm -f "$UNITDIR/duressd-health.service" "$UNITDIR/duressd-health.timer"
     systemctl daemon-reload
 
     step "Removing binaries"
