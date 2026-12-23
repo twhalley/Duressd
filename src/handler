@@ -1463,6 +1463,27 @@ cmd_health() {
         checks+=("warn:luks_devices:no LUKS containers discovered — nothing to wipe")
     fi
 
+    # 6 — boot-trigger drift. The pacman update guard catches a .pacnew dropping
+    # the hook, but a manual `mkinitcpio -P` (or a dracut-based distro) can silently
+    # disarm the boot wipe with no pacman transaction to intercept. This surfaces it
+    # here so a periodic `duressd health` (see the health timer) catches the drift
+    # before you need the trigger. Paths mirror the update guard; overridable for tests.
+    local _mkconf="${DURESSD_MKINITCPIO_CONF:-/etc/mkinitcpio.conf}"
+    local _initcpio_install="${DURESSD_INITCPIO_INSTALL:-/etc/initcpio/install}"
+    local _initramfs_img="${DURESSD_INITRAMFS_IMG:-/boot/initramfs-linux.img}"
+    # The install hook's presence is the reliable "a boot trigger was installed"
+    # signal (base install.sh ships only templates under LIBDIR, not here).
+    if [[ -f "$_initcpio_install/duress" ]]; then
+        if ! grep -qE '^HOOKS=.*[ (]duress[ )]' "$_mkconf" 2>/dev/null; then
+            checks+=("fail:boot_trigger:installed but DISARMED — 'duress' missing from $_mkconf HOOKS; re-add it before 'encrypt', then run mkinitcpio -P")
+        elif command -v lsinitcpio >/dev/null 2>&1 && [[ -f "$_initramfs_img" ]] \
+             && ! lsinitcpio -l "$_initramfs_img" 2>/dev/null | grep -q 'hooks/duress'; then
+            checks+=("warn:boot_trigger:'duress' is in HOOKS but not in $_initramfs_img — regenerate with mkinitcpio -P")
+        else
+            checks+=("ok:boot_trigger:boot-time duress trigger is armed")
+        fi
+    fi
+
     local fail_count=0 warn_count=0 ok_count=0
     for c in "${checks[@]}"; do
         local level="${c%%:*}"

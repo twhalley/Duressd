@@ -122,6 +122,17 @@ socket_unreachable_msg() {
 # password prompt has no place in a non-interactive trigger.
 ensure_daemon_access() {
     case "${1:-}" in
+        export-config|import-config)
+            # Filesystem ops on the root-only config store — need root, not the socket.
+            if [[ $EUID -ne 0 ]]; then
+                if [[ -t 0 && -t 2 ]] && command -v sudo >/dev/null 2>&1; then
+                    echo -e "${DIM}  duressd needs root for the config store — re-running with sudo…${RST}" >&2
+                    exec sudo -- "$0" "$@"
+                fi
+                echo -e "${RED}  This command needs root — run it with sudo.${RST}" >&2
+                exit 1
+            fi
+            return 0 ;;
         passgen|logs|service|install-shortcuts|verify-wipe|-h|--help|help) return 0 ;;
     esac
     socket_hidden_by_perms || return 0
@@ -1656,6 +1667,85 @@ cmd_health() {
 }
 
 # ── change passphrase ─────────────────────────────────────────────────────────
+cmd_export_config() {
+    section "Export duressd configuration"
+    local cfgdir="${DURESSD_CFGDIR:-/etc/duressd}"
+    local out="${1:-}"
+    [[ -f "$cfgdir/config" ]] || { bad "Not configured — nothing to export ($cfgdir/config not found)."; return 1; }
+    if [[ -z "$out" ]]; then
+        out="./duressd-config-$(hostname -s 2>/dev/null || uname -n)-$(date +%Y%m%d%H%M%S).tar.gz"
+    fi
+
+    # Archive ONLY the known config artefacts (never a blind tar of the dir), from
+    # inside cfgdir so the paths are flat, with a tight umask so the file is 0600.
+    local -a members=(config)
+    [[ -f "$cfgdir/passphrase.luks" ]] && members+=(passphrase.luks)
+    ( umask 077; tar -czf "$out" -C "$cfgdir" "${members[@]}" ) 2>/dev/null \
+        || { bad "Failed to write archive to $out"; return 1; }
+    chmod 600 "$out" 2>/dev/null || true
+
+    good "Wrote $out"
+    info "  Contents: ${members[*]}"
+    if printf '%s\n' "${members[@]}" | grep -qx passphrase.luks; then
+        echo >&2
+        warn "This archive contains your duress-passphrase oracle (passphrase.luks)."
+        warn "It is an Argon2id LUKS keyslot — NOT plaintext, but a weak passphrase is"
+        warn "offline-guessable from it. Protect this file like the passphrase itself."
+    fi
+    echo >&2
+    info "  Triggers (boot/PAM/SSH) are machine-specific and are NOT in this archive."
+    info "  After importing on a new machine, re-arm the ones you use:"
+    info "    sudo duressd install-luks-trigger    sudo duressd install-login-trigger"
+    command -v sha256sum >/dev/null 2>&1 && info "  sha256: $(sha256sum "$out" | cut -d' ' -f1)"
+}
+
+cmd_import_config() {
+    section "Import duressd configuration"
+    local cfgdir="${DURESSD_CFGDIR:-/etc/duressd}"
+    local in="" force=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force) force=1 ;;
+            -*)      bad "unknown option: $1"; return 1 ;;
+            *)       in="$1" ;;
+        esac
+        shift
+    done
+    [[ -n "$in" ]] || { bad "Usage: duressd import-config <archive.tar.gz> [--force]"; return 1; }
+    [[ -f "$in" ]] || { bad "Archive not found: $in"; return 1; }
+    if [[ -f "$cfgdir/config" && $force -ne 1 ]]; then
+        bad "$cfgdir/config already exists — refusing to overwrite without --force."
+        info "  Back up the current one first:  duressd export-config"
+        return 1
+    fi
+
+    # Extract to a scratch dir and copy ONLY known members — never blind-extract a
+    # tarball into /etc as root (guards against path-traversal / symlink members).
+    local tmp; tmp="$(mktemp -d)" || { bad "mktemp failed"; return 1; }
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" RETURN
+    tar -xzf "$in" -C "$tmp" 2>/dev/null || { bad "Not a valid gzip tar archive: $in"; return 1; }
+    [[ -f "$tmp/config" ]] || { bad "Archive has no 'config' — not a duressd export."; return 1; }
+    grep -qE '^CONFIGURED=' "$tmp/config" \
+        || { bad "'config' does not look like a duressd config (no CONFIGURED= line)."; return 1; }
+
+    install -d -m 0700 "$cfgdir"
+    install -m 0600 "$tmp/config" "$cfgdir/config"
+    [[ -f "$tmp/passphrase.luks" ]] && install -m 0600 "$tmp/passphrase.luks" "$cfgdir/passphrase.luks"
+
+    good "Imported configuration into $cfgdir"
+    # The daemon reads config per-operation, but restart so STATUS reflects it now.
+    if [[ $EUID -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl try-restart duressd.service >/dev/null 2>&1 || true
+    fi
+    echo >&2
+    info "  Verify with:  duressd status   and   duressd health"
+    warn "Triggers are NOT restored by import — re-arm the ones you use:"
+    info "    sudo duressd install-luks-trigger     # boot-time"
+    info "    sudo duressd install-login-trigger    # PAM login"
+    info "    sudo duressd install-ssh-trigger --pubkey …   # remote"
+}
+
 cmd_change_passphrase() {
     section "Change Duress Passphrase"
     require_configured || return 1
@@ -1997,6 +2087,8 @@ ${BLD}Configuration:${RST}
   ${CYN}configure${RST}               Set up duress passphrase and wipe options
   ${CYN}change-passphrase${RST}       Atomically replace the duress passphrase (custom type only)
   ${CYN}unconfigure${RST}             Erase passphrase hash and remove config
+  ${CYN}export-config${RST}           Save config (+ passphrase oracle) to a portable archive
+  ${CYN}import-config <file>${RST}    Restore config from an export archive; ${DIM}--force to overwrite${RST}
   ${CYN}passgen${RST}                 Generate a strong random passphrase
 
 ${BLD}Actions:${RST}
@@ -2044,6 +2136,8 @@ else
         configure)            cmd_configure ;;
         change-passphrase)    cmd_change_passphrase ;;
         unconfigure)          cmd_unconfigure ;;
+        export-config)        shift; cmd_export_config "$@" ;;
+        import-config)        shift; cmd_import_config "$@" ;;
         passgen)              cmd_passgen ;;
         dry-run|dryrun)       cmd_dryrun ;;
         test)                 cmd_test ;;

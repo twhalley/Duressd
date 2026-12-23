@@ -96,3 +96,38 @@ teardown() { teardown_stubs; }
     assert_ok
     assert_output_contains "no LUKS containers found"
 }
+
+# ── interrupted-wipe guarantee ────────────────────────────────────────────────
+# The whole safety model rests on Phase 1 (luksErase) destroying the volume key
+# FIRST, so data is cryptographically unrecoverable even if an adversary cuts
+# power before the slow Phase 2 / 2.5 / 3 overwrites finish. These assert that
+# ordering so a future refactor that overwrites-before-erasing fails CI.
+
+# First 1-indexed output line that contains the fixed string $1 (empty if none).
+_line_of() { printf '%s\n' "$output" | grep -nF -- "$1" | head -1 | cut -d: -f1; }
+
+@test "interrupted-wipe guarantee: crypto destruction precedes the full-device + RAID overwrite" {
+    export OVERWRITE_LUKS_HEADER=false WIPE_FULL_DEVICE=true WIPE_RAID=true
+    run wipe_real
+    assert_ok
+    stub_called_with cryptsetup luksErase
+    local p1 p25 p3
+    p1=$(_line_of "luksErase")
+    p25=$(_line_of "Phase 2.5")
+    p3=$(_line_of "Phase 3")
+    [ -n "$p1" ]  || { echo "no luksErase marker in output"; echo "$output"; false; }
+    [ -n "$p25" ] && [ "$p1" -lt "$p25" ] || { echo "luksErase($p1) must precede Phase 2.5($p25)"; echo "$output"; false; }
+    [ -n "$p3" ]  && [ "$p1" -lt "$p3" ]  || { echo "luksErase($p1) must precede Phase 3($p3)"; echo "$output"; false; }
+}
+
+@test "interrupted-wipe guarantee: crypto destruction precedes the header overwrite (Phase 2)" {
+    export OVERWRITE_LUKS_HEADER=true WIPE_FULL_DEVICE=false WIPE_RAID=false
+    run wipe_real
+    assert_ok
+    stub_called_with cryptsetup luksErase
+    local p1 p2
+    p1=$(_line_of "luksErase")
+    p2=$(_line_of "Phase 2 [")
+    [ -n "$p1" ] || { echo "no luksErase marker in output"; echo "$output"; false; }
+    [ -n "$p2" ] && [ "$p1" -lt "$p2" ] || { echo "luksErase($p1) must precede Phase 2($p2)"; echo "$output"; false; }
+}

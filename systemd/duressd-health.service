@@ -1,0 +1,15 @@
+[Unit]
+Description=Duressd — periodic health / boot-trigger drift check
+Documentation=file:///usr/local/lib/duressd/
+After=duressd.service
+Wants=duressd.service
+
+[Service]
+Type=oneshot
+# Tolerant by design: this must never enter a persistent "failed" state just
+# because the box is (say) not configured yet — that would be daily noise in
+# `systemctl --failed`. The value is the journal line it leaves every run.
+# Real trouble — e.g. the boot duress trigger silently disarmed by a manual
+# `mkinitcpio -P` outside pacman — shows as a ⚠/✘ CHECK line. Read it with:
+#     journalctl -u duressd-health.service
+ExecStart=/bin/sh -c '/usr/local/bin/duressd health || true'
