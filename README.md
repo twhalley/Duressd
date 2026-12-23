@@ -50,7 +50,7 @@ duressd trigger          ← enter duress passphrase
               echo o > /proc/sysrq-trigger  ← last resort
 ```
 
-**After Phase 1 the data is cryptographically irrecoverable** — the LUKS volume key is gone. Phases 2 and 3 add forensic deniability and physical overwrite, not additional secrecy.
+**After Phase 1 the data is cryptographically irrecoverable** — the LUKS volume key is gone. Phases 2 and 3 add forensic deniability and physical overwrite, not additional secrecy. (This holds at the logical layer on all media, and at the *physical* layer on TRIM-honouring drives; see [Flash media & wear-levelling](#security-model) for the one caveat on USB/SD flash.)
 
 ---
 
@@ -756,6 +756,19 @@ The double `--force` bypasses systemd's graceful shutdown sequence, which would 
 | Re-keying the oracle | `configure` on an existing setup and `change-passphrase` both require the **current** passphrase; `CONFIGURE` can't silently overwrite the oracle |
 | PAM login trigger armed? | `DURESSD_PAM_DRYRUN=1` in `trigger.env` **disarms** the login trigger (preview-only); `status`/`health` warn loudly when it is set |
 | SIGPIPE / client disconnect | `trap '' SIGPIPE` in handler ensures a client crash never leaves the daemon in an inconsistent state. During countdown, `printf || exit 0` aborts a wipe if the client disconnects |
+
+### Flash media & wear-levelling
+
+The one real caveat to "the key is gone." Phase 1 (`luksErase`) overwrites the LUKS **keyslots** — the *logical* sectors holding the passphrase-wrapped copies of the volume key. On any device with a flash translation layer and wear-levelling (**USB sticks, SD cards, eMMC, SSD/NVMe**), a logical overwrite does **not** guarantee the *physical* cells holding the old keyslot are erased — the controller may service the write from a fresh cell and leave the stale one intact until it is garbage-collected. The only command that tells the controller to physically erase stale cells is **TRIM/UNMAP** (`blkdiscard`), which duressd issues on the full-device / `--depth full` paths.
+
+| Media | Effect of Phase 1 |
+|-------|-------------------|
+| TRIM-honouring NVMe / SATA SSD | `blkdiscard` erases the stale cells — keyslots physically gone. **Strong guarantee.** |
+| Typical USB stick / SD card | Usually **ignores** TRIM (the `blkdiscard` is a silent no-op) — an adversary with chip-off capability could recover the **old keyslot ciphertext**. |
+
+**A recovered keyslot is not plaintext.** It is the volume key *wrapped* under your passphrase via Argon2id — useless on its own. The break is complete only if the adversary **also** gets the passphrase: a weak one brute-forced offline from the recovered keyslot, or one later coerced from you. duressd enforces a minimum passphrase length precisely to keep offline brute-force infeasible.
+
+**Bottom line:** on TRIM-honouring media the erasure is physical and complete; on wear-levelled flash the hard guarantee is "the keyslots are logically destroyed and anything that survives is Argon2id-protected," not "the key material is physically gone." If your threat model includes chip-off forensics **and** a path to your passphrase, use a self-encrypting / TRIM-honouring drive and a strong duress passphrase.
 
 ### Deniability & discoverability
 
