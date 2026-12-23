@@ -7,6 +7,11 @@ set -euo pipefail
 SOCKET=${DURESSD_SOCKET:-/run/duressd/control.sock}
 SERVICE=duressd
 
+# Release version. Keep in sync with ./VERSION, the top of CHANGELOG.md, and the
+# git tag (vX.Y.Z) cut on main. Baked in here because the CLI is installed
+# standalone to /usr/local/bin and has no source tree to read VERSION from.
+DURESSD_VERSION="1.0.0"
+
 # socat's default fin-wait is 0.5s: once we send our one command line and its
 # stdin hits EOF, socat force-closes the socket 0.5s later — cutting the daemon's
 # reply mid-stream. Fast commands (STATUS) finish inside that window, but a dry
@@ -122,7 +127,7 @@ socket_unreachable_msg() {
 # password prompt has no place in a non-interactive trigger.
 ensure_daemon_access() {
     case "${1:-}" in
-        passgen|logs|service|install-shortcuts|verify-wipe|-h|--help|help) return 0 ;;
+        passgen|logs|service|install-shortcuts|verify-wipe|-h|--help|help|version|--version|-v) return 0 ;;
     esac
     socket_hidden_by_perms || return 0
     if [[ "${1:-}" != trigger-remote && -t 0 && -t 2 ]] && command -v sudo >/dev/null 2>&1; then
@@ -341,6 +346,7 @@ _armed_triggers() {
 # ── status ────────────────────────────────────────────────────────────────────
 cmd_status() {
     section "Daemon status"
+    printf '  %-30s %s\n' "duressd version:" "${DURESSD_VERSION}" >&2
     local result
     result=$(send_cmd "$CYN" STATUS) || return 1
 
@@ -1992,6 +1998,7 @@ ${BLD}Diagnostics:${RST}
   ${CYN}logs [N]${RST}                Show last N (default 50) journal lines for the service
   ${CYN}verify${RST}                  Test passphrase works without wiping
   ${CYN}verify-wipe <device>${RST}    ${GRN}Read-only audit of a wiped disk — PASS/FAIL, touches nothing${RST}; ${DIM}--depth, --json${RST}
+  ${CYN}version${RST}                 Print the duressd version and exit
 
 ${BLD}Configuration:${RST}
   ${CYN}configure${RST}               Set up duress passphrase and wipe options
@@ -2057,6 +2064,7 @@ else
         install-ssh-trigger)  shift; cmd_install_ssh_trigger "$@" ;;
         install-luks-trigger) shift; cmd_install_luks_trigger "$@" ;;
         install-login-trigger) shift; cmd_install_login_trigger "$@" ;;
+        version|--version|-v) printf 'duressd %s\n' "$DURESSD_VERSION" ;;
         -h|--help|help)       usage ;;
         *)                    bad "Unknown command: $1"; usage ;;
     esac

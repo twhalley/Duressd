@@ -50,7 +50,7 @@ duressd trigger          ← enter duress passphrase
               echo o > /proc/sysrq-trigger  ← last resort
 ```
 
-**After Phase 1 the data is cryptographically irrecoverable** — the LUKS volume key is gone. Phases 2 and 3 add forensic deniability and physical overwrite, not additional secrecy.
+**After Phase 1 the data is cryptographically irrecoverable** — the LUKS volume key is gone. Phases 2 and 3 add forensic deniability and physical overwrite, not additional secrecy. (This holds at the logical layer on all media, and at the *physical* layer on TRIM-honouring drives; see [Flash media & wear-levelling](#security-model) for the one caveat on USB/SD flash.)
 
 ---
 
@@ -91,7 +91,7 @@ wget -qO- https://raw.githubusercontent.com/twhalley/Duressd/main/install.sh | s
 
 When run this way `install.sh` detects that the `src/` tree is absent, downloads the full archive from GitHub automatically, and proceeds with the normal install. No separate bootstrap script needed.
 
-> ⚠️ **`curl … | sudo bash` runs unverified code as root** and defaults to the moving `main` branch — there is no signature/checksum check. For a security tool, prefer **clone-review-run** (below), or at least pin a **reviewed tag** rather than `main`: `curl -sSL …/<TAG>/install.sh | DURESSD_REF=<TAG> sudo bash` (the bootstrap downloads the archive for `$DURESSD_REF`).
+> ⚠️ **`curl … | sudo bash` runs unverified code as root** and defaults to the moving `main` branch — there is no signature/checksum check. For a security tool, prefer **clone-review-run** (below), or at least pin a **reviewed tag** (e.g. `v1.0.0`) rather than `main`: `curl -sSL …/<TAG>/install.sh | DURESSD_REF=<TAG> sudo bash` (the bootstrap downloads the archive for `$DURESSD_REF`). See the [releases page](https://github.com/twhalley/Duressd/releases) for tags.
 
 ### Manual install
 
@@ -757,6 +757,28 @@ The double `--force` bypasses systemd's graceful shutdown sequence, which would 
 | PAM login trigger armed? | `DURESSD_PAM_DRYRUN=1` in `trigger.env` **disarms** the login trigger (preview-only); `status`/`health` warn loudly when it is set |
 | SIGPIPE / client disconnect | `trap '' SIGPIPE` in handler ensures a client crash never leaves the daemon in an inconsistent state. During countdown, `printf || exit 0` aborts a wipe if the client disconnects |
 
+### Flash media & wear-levelling
+
+The one real caveat to "the key is gone." Phase 1 (`luksErase`) overwrites the LUKS **keyslots** — the *logical* sectors holding the passphrase-wrapped copies of the volume key. On any device with a flash translation layer and wear-levelling (**USB sticks, SD cards, eMMC, SSD/NVMe**), a logical overwrite does **not** guarantee the *physical* cells holding the old keyslot are erased — the controller may service the write from a fresh cell and leave the stale one intact until it is garbage-collected. The only command that tells the controller to physically erase stale cells is **TRIM/UNMAP** (`blkdiscard`), which duressd issues on the full-device / `--depth full` paths.
+
+| Media | Effect of Phase 1 |
+|-------|-------------------|
+| TRIM-honouring NVMe / SATA SSD | `blkdiscard` erases the stale cells — keyslots physically gone. **Strong guarantee.** |
+| Typical USB stick / SD card | Usually **ignores** TRIM (the `blkdiscard` is a silent no-op) — an adversary with chip-off capability could recover the **old keyslot ciphertext**. |
+
+**A recovered keyslot is not plaintext.** It is the volume key *wrapped* under your passphrase via Argon2id — useless on its own. The break is complete only if the adversary **also** gets the passphrase: a weak one brute-forced offline from the recovered keyslot, or one later coerced from you. duressd enforces a minimum passphrase length precisely to keep offline brute-force infeasible.
+
+**Bottom line:** on TRIM-honouring media the erasure is physical and complete; on wear-levelled flash the hard guarantee is "the keyslots are logically destroyed and anything that survives is Argon2id-protected," not "the key material is physically gone." If your threat model includes chip-off forensics **and** a path to your passphrase, use a self-encrypting / TRIM-honouring drive and a strong duress passphrase.
+
+### Deniability & discoverability
+
+duressd is a **wipe mechanism, not a hidden feature** — this is a deliberate part of the threat model, not an oversight.
+
+- **What duressd promises:** on a correct trigger it makes the encrypted data cryptographically unrecoverable (Phase 1, `luksErase`) — fast, and before any slow overwrite completes, so the guarantee holds even if power is cut mid-wipe.
+- **What it does *not* promise:** that an adversary cannot tell it is installed. Anyone who images the disk *before* a trigger can see the `duressd` binary, the `duressd.service` unit, `/etc/duressd/`, the shell aliases, and — if the boot trigger is armed — the initramfs hook and the oracle file. From that they can infer that a duress passphrase exists, which may change how they coerce you.
+- **No plausible deniability.** If your threat model requires that an adversary not *know* a duress capability exists, duressd does not provide that — a hidden-volume / deniable-wipe design is a different tool.
+- **`traces` depth leaves encrypted data as keyless high-entropy bytes** — an examiner can still tell that an encrypted volume of size X existed and was crypto-erased. Use `--depth full` to erase that evidence too. See the boot trigger's [security notes](#triggering-via-luks-passphrase-at-boot) for the per-depth detail.
+
 ---
 
 ## Testing
@@ -1025,3 +1047,42 @@ The GitHub archive download was interrupted or the layout changed. Fall back to:
 ```bash
 git clone https://github.com/twhalley/Duressd.git && cd Duressd && sudo bash install.sh
 ```
+
+## Contributing
+
+`main` is protected — changes land through a pull request, never a direct push.
+
+- **Pull request required.** No direct pushes to `main`; force-pushes and branch deletion are blocked.
+- **Signed commits required.** Every commit must carry a valid signature (`git config commit.gpgsign true`).
+- **CI must pass.** The `lint + unit tests` check is required. Run it locally before pushing:
+  ```bash
+  make test     # shellcheck + bats unit tests — no root needed
+  ```
+  The loop-device integration job is advisory (it has a known udev-reassembly flake on shared runners) and is **not** a required check.
+- Don't break the wipe-engine invariants — see [docs/PORTING.md](docs/PORTING.md#invariants-a-port-must-not-break).
+
+## Portability
+
+duressd's runtime triggers and wipe engine run on any systemd distribution; the boot trigger, the update-survival guard, and packaging are currently Arch-specific. See **[docs/PORTING.md](docs/PORTING.md)** for the full port map (Debian/Ubuntu via initramfs-tools, Fedora via dracut) and the suggested order.
+
+## Related work
+
+I also proposed and implemented the same **crypto-erase-first** duress wipe for **Tails** — a root D-Bus daemon (`org.boum.tails.Duress`) plus a Persistent Storage UI that erases persistent storage (and, optionally, the whole Tails USB) when a duress passphrase is entered, with a non-destructive test mode and the same `luksErase`-first guarantee duressd uses (merge request `!2828`). It was closed as a duplicate of Tails' long-standing request `#6582`.
+
+- **Tails #21533 — Duress wipe (emergency erasure of persistent storage):** <https://gitlab.tails.net/tails/tails/-/work_items/21533>
+
+## Security
+
+Found a flaw where `duressd` behaves contrary to its documented guarantees (a
+wipe that fails to destroy data, fires without its trigger, or leaks the duress
+passphrase)? Please report it **privately** — see [SECURITY.md](SECURITY.md).
+Irreversible data loss from a correctly triggered wipe is the intended
+behaviour, not a vulnerability.
+
+## License
+
+Released under the [MIT License](LICENSE).
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
