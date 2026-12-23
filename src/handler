@@ -83,9 +83,9 @@ load_config() {
         key="${line%%=*}"; val="${line#*=}"
         case "$key" in
             CONFIGURED|PASSWORD_TYPE|VERIFY_DEVICE|OVERWRITE_LUKS_HEADER|\
-            WIPE_FULL_DEVICE|WIPE_RAID|WIPE_BOOT_ARTIFACTS|WIPE_HARDWARE_KEYS|\
-            WIPE_COUNTDOWN|WIPE_COUNTDOWN_PAM|WIPE_SECUREBOOT_KEYS|\
-            BOOT_WIPE_SHOW_PROGRESS)
+            WIPE_FULL_DEVICE|WIPE_ALL_DEVICES|WIPE_RAID|WIPE_BOOT_ARTIFACTS|\
+            WIPE_HARDWARE_KEYS|WIPE_COUNTDOWN|WIPE_COUNTDOWN_PAM|\
+            WIPE_SECUREBOOT_KEYS|BOOT_WIPE_SHOW_PROGRESS)
                 printf -v "$key" '%s' "$val" ;;
         esac
     done < "$CFGFILE"
@@ -190,6 +190,23 @@ discover_luks_devices() {
         cryptsetup isLuks "$dev" 2>/dev/null && printf '%s\n' "$dev"
     done < <(lsblk -lnpo NAME 2>/dev/null)
     return 0   # exit status must not depend on whether the last device was LUKS
+}
+
+# Enumerate every whole disk (lsblk TYPE=disk) the kernel sees that is in scope.
+# Used ONLY by WIPE_ALL_DEVICES to extend the full-device wipe to drives carrying
+# no LUKS header (plain data disks, unencrypted external media) — luksErase cannot
+# touch those, so the Phase 3 overwrite is their only destruction. Scoped by
+# DURESSD_TARGET_DEVICES exactly like every other phase, so an integration run or
+# the host's own disks are never enumerated unless explicitly targeted.
+discover_all_disks() {
+    local name type
+    while read -r name type; do
+        [[ "$type" == disk ]] || continue
+        _is_block "$name" || continue
+        _in_scope "$name" || continue
+        printf '%s\n' "$name"
+    done < <(lsblk -lnpo NAME,TYPE 2>/dev/null)
+    return 0   # a trailing non-disk row must not set a failing exit status
 }
 
 # Tear down every active dm-crypt mapping (unmount first so nothing is "in use").
@@ -987,7 +1004,8 @@ wipe_real() {
     #   raid_disks  — disks holding LUKS through RAID; Phase 3 uses the fast teardown
     local -a parent_devs=() full_devs=() raid_disks=()
     if [[ "${WIPE_FULL_DEVICE:-false}" == true ]] \
-    || [[ "${WIPE_BOOT_ARTIFACTS:-false}" == true ]]; then
+    || [[ "${WIPE_BOOT_ARTIFACTS:-false}" == true ]] \
+    || [[ "${WIPE_ALL_DEVICES:-false}" == true ]]; then
         declare -A _seen=() _seen_full=()
         local _n _t _chain
         for dev in "${luks_devs[@]}"; do
@@ -1027,6 +1045,24 @@ wipe_real() {
         unset _seen _seen_full
     fi
 
+    # WIPE_ALL_DEVICES — "scorched earth": add EVERY in-scope whole disk to the
+    # full-device wipe set, including drives with no LUKS header. Seeded from the
+    # LUKS-derived parent_devs so a disk already queued (including a RAID member,
+    # which is in parent_devs but intentionally NOT in full_devs — Phase 2.5 zeroes
+    # its superblock instead) is not added to full_devs a second time.
+    if [[ "${WIPE_ALL_DEVICES:-false}" == true ]]; then
+        declare -A _seen_all=()
+        local _p _ad
+        for _p in ${parent_devs[@]+"${parent_devs[@]}"}; do _seen_all["$_p"]=1; done
+        while IFS= read -r _ad; do
+            [[ -z "$_ad" ]] && continue
+            [[ -n "${_seen_all[$_ad]:-}" ]] && continue
+            _seen_all["$_ad"]=1
+            parent_devs+=("$_ad"); full_devs+=("$_ad")
+        done < <(discover_all_disks)
+        unset _seen_all
+    fi
+
     prog 7 "Found ${#luks_devs[@]} LUKS container(s)${luks_devs[*]:+: ${luks_devs[*]}}"
     if (( DRYRUN )); then
         if (( ${#luks_devs[@]} )); then
@@ -1035,6 +1071,8 @@ wipe_real() {
             plan_note "No LUKS containers found on this system"
         fi
         (( ${#parent_devs[@]} )) && plan_note "Parent disk(s) in scope: ${parent_devs[*]}" || true
+        [[ "${WIPE_ALL_DEVICES:-false}" == true ]] \
+            && plan_note "WIPE_ALL_DEVICES=true — Phase 3 will overwrite EVERY disk above, encrypted or not" || true
     fi
 
     # Sizes live in the metadata Phase 1 is about to destroy: read them now.
@@ -1043,7 +1081,9 @@ wipe_real() {
     fi
     # RAID geometry lives in the metadata Phase 1 destroys, so snapshot it now for
     # EITHER the RAID-teardown phase (Phase 2.5) or the full-device wipe (Phase 3).
-    if [[ "${WIPE_RAID:-false}" == true || "${WIPE_FULL_DEVICE:-false}" == true ]]; then
+    # WIPE_ALL_DEVICES overwrites every disk, so any array on them must come down too.
+    if [[ "${WIPE_RAID:-false}" == true || "${WIPE_FULL_DEVICE:-false}" == true \
+       || "${WIPE_ALL_DEVICES:-false}" == true ]]; then
         snapshot_raid
     fi
 
@@ -1090,9 +1130,11 @@ wipe_real() {
 
     # Phase 2.5 — RAID teardown. Its own phase/flag, but a full-device wipe REQUIRES
     # it first (an active array holds its member disks open, blocking the overwrite),
-    # so it also runs whenever WIPE_FULL_DEVICE is set. Runs AFTER the header overwrite
-    # (which needs the /dev/mdX device still assembled) and BEFORE the full overwrite.
-    if [[ "${WIPE_RAID:-false}" == true || "${WIPE_FULL_DEVICE:-false}" == true ]]; then
+    # so it also runs whenever WIPE_FULL_DEVICE or WIPE_ALL_DEVICES is set (both
+    # overwrite member disks, which an assembled array holds open). Runs AFTER the
+    # header overwrite (needs /dev/mdX still assembled) and BEFORE the full overwrite.
+    if [[ "${WIPE_RAID:-false}" == true || "${WIPE_FULL_DEVICE:-false}" == true \
+       || "${WIPE_ALL_DEVICES:-false}" == true ]]; then
         dhead "Phase 2.5 — RAID teardown (stop arrays, zero member superblocks)"
         prog 52 "Phase 2.5 — dismantling RAID arrays"
         raid_fast_teardown
@@ -1101,7 +1143,9 @@ wipe_real() {
         plan_skip "disabled (needs WIPE_RAID=true or a full-device wipe)"
     fi
 
-    if [[ "${WIPE_FULL_DEVICE:-false}" == true ]]; then
+    # Phase 3 runs for a normal full-device wipe AND for WIPE_ALL_DEVICES — the
+    # latter is the only destruction a non-LUKS disk gets, so it must force Phase 3.
+    if [[ "${WIPE_FULL_DEVICE:-false}" == true || "${WIPE_ALL_DEVICES:-false}" == true ]]; then
         dhead "Phase 3 — full block-device overwrite"
         prog 55 "Phase 3 — wiping full block device(s)"
         phase3_wipe_full_devices ${full_devs[@]+"${full_devs[@]}"}
@@ -1115,7 +1159,7 @@ wipe_real() {
     # working binaries. After this, only bash builtins + procfs are reliable.
     if [[ "${WIPE_BOOT_ARTIFACTS:-false}" == true ]]; then
         wipe_parent_tables ${parent_devs[@]+"${parent_devs[@]}"}
-    elif [[ "${WIPE_FULL_DEVICE:-false}" == true ]]; then
+    elif [[ "${WIPE_FULL_DEVICE:-false}" == true || "${WIPE_ALL_DEVICES:-false}" == true ]]; then
         # RAID disks skip the full overwrite, so their tables still need wiping.
         wipe_parent_tables ${raid_disks[@]+"${raid_disks[@]}"}
     fi
@@ -1196,7 +1240,7 @@ run_test_adhoc_luks() {
 cmd_status() {
     local state configured=false
     local password_type=none verify_device="" overwrite=false
-    local wipe_full=false wipe_raid=false wipe_boot=false wipe_hw=false wipe_sb=false countdown=0
+    local wipe_full=false wipe_raid=false wipe_boot=false wipe_hw=false wipe_sb=false countdown=0 wipe_all=false
     local countdown_pam=0 boot_progress=false
     state=$(get_state)
 
@@ -1206,6 +1250,7 @@ cmd_status() {
         verify_device="${VERIFY_DEVICE:-}"
         overwrite="${OVERWRITE_LUKS_HEADER:-false}"
         wipe_full="${WIPE_FULL_DEVICE:-false}"
+        wipe_all="${WIPE_ALL_DEVICES:-false}"
         wipe_raid="${WIPE_RAID:-false}"
         wipe_boot="${WIPE_BOOT_ARTIFACTS:-false}"
         wipe_hw="${WIPE_HARDWARE_KEYS:-false}"
@@ -1221,6 +1266,7 @@ cmd_status() {
        "verify_device=${verify_device:-none}" \
        "overwrite_luks_header=${overwrite}" \
        "wipe_full_device=${wipe_full}" \
+       "wipe_all_devices=${wipe_all}" \
        "wipe_raid=${wipe_raid}" \
        "wipe_boot_artifacts=${wipe_boot}" \
        "wipe_hardware_keys=${wipe_hw}" \
@@ -1233,7 +1279,7 @@ cmd_status() {
 cmd_configure() {
     # argv: b64(luks_pass) b64(type) b64(duress_pass) overwrite wipe_full countdown
     #       wipe_boot wipe_hw wipe_sb wipe_raid countdown_pam boot_show_progress
-    #       [b64(current_passphrase)]
+    #       wipe_all_devices [b64(current_passphrase)]
     local luks_pass password_type duress_pass overwrite wipe_full countdown wipe_boot
     luks_pass=$(printf '%s'     "${argv[0]}" | base64 -d)
     password_type=$(printf '%s' "${argv[1]}" | base64 -d)
@@ -1247,6 +1293,7 @@ cmd_configure() {
     local wipe_raid="${argv[9]:-false}"             # RAID teardown as its own phase (Phase 2.5)
     local countdown_pam="${argv[10]:-$countdown}"   # login (PAM) countdown; defaults to the local one
     local boot_show_progress="${argv[11]:-false}"   # boot-hook live progress bar (opt-in)
+    local wipe_all_devices="${argv[12]:-false}"     # scorched-earth: wipe EVERY disk, not just LUKS (opt-in)
 
     # Validate inputs from the (root-only) socket defensively. password_type is an
     # allowlist — this both rejects garbage and blocks a newline smuggled through
@@ -1260,17 +1307,18 @@ cmd_configure() {
     [[ "$countdown" =~ ^[0-9]+$ ]] || die "Invalid countdown (must be a non-negative integer)"
     [[ "$countdown_pam" =~ ^[0-9]+$ ]] || die "Invalid PAM countdown (must be a non-negative integer)"
     case "$boot_show_progress" in true|false) ;; *) die "Invalid boot-progress flag (expected 'true' or 'false')" ;; esac
+    case "$wipe_all_devices"  in true|false) ;; *) die "Invalid all-devices flag (expected 'true' or 'false')" ;; esac
 
     # RE-AUTHORIZATION: overwriting an EXISTING config must prove knowledge of the
     # CURRENT passphrase — otherwise CONFIGURE could silently re-key the oracle to
     # an attacker-chosen passphrase, bypassing CHANGE_PASSPHRASE's old-passphrase
     # check. First-time setup (no existing config) needs no auth. The current
-    # passphrase is the optional trailing arg (argv[12], base64); load_config
+    # passphrase is the optional trailing arg (argv[13], base64); load_config
     # populates the OLD config that verify_passphrase then checks against.
     if load_config 2>/dev/null && [[ "${CONFIGURED:-false}" == true ]]; then
         local cur_pass=""
-        [[ "${#argv[@]}" -ge 13 && -n "${argv[12]:-}" ]] \
-            && cur_pass=$(printf '%s' "${argv[12]}" | base64 -d)
+        [[ "${#argv[@]}" -ge 14 && -n "${argv[13]:-}" ]] \
+            && cur_pass=$(printf '%s' "${argv[13]}" | base64 -d)
         [[ -n "$cur_pass" ]] \
             || die "Already configured — reconfiguring requires the current passphrase (or unconfigure first)"
         verify_passphrase "$cur_pass" \
@@ -1324,6 +1372,7 @@ PASSWORD_TYPE=${password_type}
 VERIFY_DEVICE=${verify_dev}
 OVERWRITE_LUKS_HEADER=${overwrite}
 WIPE_FULL_DEVICE=${wipe_full}
+WIPE_ALL_DEVICES=${wipe_all_devices}
 WIPE_RAID=${wipe_raid}
 WIPE_BOOT_ARTIFACTS=${wipe_boot}
 WIPE_HARDWARE_KEYS=${wipe_hw}

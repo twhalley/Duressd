@@ -125,3 +125,35 @@ b64() { printf '%s' "$1" | base64 -w0; }
     assert_output_contains "wipe_countdown_pam=15"
     assert_output_contains "boot_wipe_show_progress=true"
 }
+
+# ── WIPE_ALL_DEVICES — scorched-earth scope flag (argv[12]) ────────────────────
+@test "cmd_configure writes WIPE_ALL_DEVICES=true when requested" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" false false 10 false false false true 10 false true )
+    run cmd_configure
+    assert_ok
+    run cat "$DURESSD_CFGDIR/config"
+    assert_output_contains "WIPE_ALL_DEVICES=true"
+}
+
+@test "cmd_configure defaults WIPE_ALL_DEVICES to false when the arg is omitted" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" false false 10 false false false true )
+    run cmd_configure
+    assert_ok
+    run cat "$DURESSD_CFGDIR/config"
+    assert_output_contains "WIPE_ALL_DEVICES=false"
+}
+
+@test "cmd_configure rejects a non-boolean all-devices flag" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" false false 10 false false false true 10 false maybe )
+    run cmd_configure
+    assert_fail
+    assert_output_contains "Invalid all-devices"
+}
+
+@test "cmd_status reports wipe_all_devices" {
+    argv=( "$(b64 '')" "$(b64 custom)" "$(b64 Strongpass123)" false false 10 false false false true 10 false true )
+    run cmd_configure
+    assert_ok
+    run cmd_status
+    assert_output_contains "wipe_all_devices=true"
+}
