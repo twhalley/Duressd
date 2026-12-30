@@ -4,15 +4,16 @@ duressd was developed and validated on **Arch Linux**. This document maps what
 is already distro-agnostic versus what is Arch-specific, so a port to Debian/
 Ubuntu, Fedora, or others is a checklist rather than an archaeology dig.
 
-> Status: **Debian/Ubuntu boot trigger implemented but UNVALIDATED.** The runtime
-> triggers and the wipe engine already run on any systemd distro. The wipe/preview
-> core is now a single shared file (`initramfs/duress-boot-lib`) used by both the
-> Arch mkinitcpio hook and a new Debian/Ubuntu **initramfs-tools** integration.
-> The Debian path is written against the documented crypttab-keyscript mechanism
-> but has **not** been booted on real Debian/Ubuntu yet — it must be validated in
-> a VM before anyone relies on it (exactly how the Arch hook was built then
-> validated). The Fedora/dracut boot trigger, the per-distro update guard, the
-> debootstrap builder, and `.deb`/`.rpm` packaging remain to do.
+> Status: **boot trigger now covers all three mainstream initramfs generators —
+> Arch (validated), Debian/Ubuntu + Fedora/RHEL (implemented, UNVALIDATED).** The
+> runtime triggers and the wipe engine already run on any systemd distro. The
+> wipe/preview core is a single shared file (`initramfs/duress-boot-lib`) sourced
+> by all three: the Arch mkinitcpio hook, the Debian/Ubuntu **initramfs-tools**
+> integration, and the Fedora/RHEL/openSUSE **dracut** module. The Debian and
+> Fedora paths are written against the documented mechanisms but have **not** been
+> booted on those distros yet — each must be validated in a VM before anyone
+> relies on it (exactly how the Arch hook was built then validated). Still to do:
+> per-distro update guard, debootstrap/mock builders, and `.deb`/`.rpm` packaging.
 
 ## What is already portable
 
@@ -36,7 +37,7 @@ per-distro work beyond ensuring the packages are installed:
 
 | Component | Arch mechanism | Debian/Ubuntu | Fedora/RHEL |
 |-----------|----------------|---------------|-------------|
-| **Boot trigger** (initramfs duress passphrase) | mkinitcpio: `/etc/initcpio/{install,hooks}/duress`, `HOOKS=(… duress encrypt …)` in `/etc/mkinitcpio.conf`, rebuilt with `mkinitcpio -P` | **initramfs-tools** — *implemented (unvalidated)*: crypttab `keyscript=`, build hook `/etc/initramfs-tools/hooks/duress`, `update-initramfs -u` | **dracut** module (`/usr/lib/dracut/modules.d/NNduress/module-setup.sh`, `dracut -f`) — *to do* |
+| **Boot trigger** (initramfs duress passphrase) | mkinitcpio: `/etc/initcpio/{install,hooks}/duress`, `HOOKS=(… duress encrypt …)` in `/etc/mkinitcpio.conf`, rebuilt with `mkinitcpio -P` | **initramfs-tools** — *implemented (unvalidated)*: crypttab `keyscript=`, build hook `/etc/initramfs-tools/hooks/duress`, `update-initramfs -u` | **dracut** — *implemented (unvalidated)*: module `/usr/lib/dracut/modules.d/90duress/` (sources the shared core, resolves `rd.luks.uuid=`), rebuilt with `dracut -f` |
 | **Update-survival guard** (re-warn if a kernel/initramfs update drops the hook) | pacman `PostTransaction` hook (`/usr/share/libalpm/hooks/`) → `src/duressd-update-guard` | `/etc/kernel/postinst.d/` drop-in, or an apt hook | `kernel-install` plugin, or a dnf `%posttrans` |
 | **initramfs image path / list tool** | `/boot/initramfs-linux.img`, `lsinitcpio -l` | `/boot/initrd.img-$(uname -r)`, `lsinitramfs` | `/boot/initramfs-$(uname -r).img`, `lsinitrd` |
 | **Test-image / golden builder** | `pacstrap` (`tests/physical/build-laptop-image.sh`, `tests/e2e/*`) | `debootstrap` | `dnf --installroot` / `mock` |
@@ -74,6 +75,44 @@ integration (`_install_luks_initramfs_tools`). The pieces:
    that a normal passphrase still boots.
 4. Only then test a real duress wipe on a throwaway VM disk.
 
+### Fedora/RHEL/openSUSE boot trigger (implemented, UNVALIDATED)
+
+`duressd install-luks-trigger` routes to the dracut integration
+(`_install_luks_dracut`) when neither `mkinitcpio` nor `update-initramfs` is
+present but `dracut` is. Unlike Debian this path is **fully automatic — no
+crypttab edit**:
+
+- **`initramfs/dracut-module-setup`** → installed as
+  `/usr/lib/dracut/modules.d/90duress/module-setup.sh`. Its `check()`
+  auto-includes the module whenever the oracle is present; `install()` bakes the
+  shared core (`/duress-boot-lib`), the oracle, and the `BOOT_WIPE_*` flags (same
+  config keys as the Arch/Debian hooks) and installs the runtime hook.
+- **`initramfs/dracut-duress-hook`** → the runtime hook. It resolves the LUKS
+  device from the existing `rd.luks.uuid=` (and `rd.luks.name=`) cmdline, prompts,
+  tests the same Argon2id oracle, and either `_duress_destroy` + powers off
+  (duress) or opens the volume itself as `luks-<uuid>` so the crypt module's
+  unlock is satisfied (normal).
+- `install-luks-trigger` writes `BOOT_WIPE_DEPTH` into the config and runs
+  `dracut -f` (skip with `DURESSD_NO_DRACUT` for tests). Seams:
+  `DURESSD_DRACUT_MODULES`, `DURESSD_DRACUT_LIBDIR`.
+
+**Known open question to settle in the VM:** the exact dracut **hook stage** that
+pre-empts the crypt unlock differs between a systemd-in-initramfs build (Fedora
+default, LUKS opened by `systemd-cryptsetup@.service` from `rd.luks.uuid=`) and
+the legacy crypt module. The first cut installs the hook in `pre-mount`; if the
+duress prompt does not appear before the normal unlock, move the stage earlier or
+integrate with `systemd-cryptsetup`. A wrong stage fails **safe** (normal unlock
+still works; the duress check just does not fire).
+
+**Validate before trusting it** (in a Fedora VM, never on a real box):
+1. `duressd configure` (custom passphrase) → `duressd install-luks-trigger`
+   (installs the module + runs `dracut -f`; no crypttab edit).
+2. Add `duressd.dryrun` to the kernel cmdline, reboot, enter the duress
+   passphrase → confirm the GREEN preview, that **nothing** is destroyed, and that
+   a normal passphrase still boots. If the prompt never appears, tune the hook
+   stage (above) and `dracut -f` again.
+3. Only then test a real duress wipe on a throwaway VM disk.
+
 ### The health drift check is parameterised, but only Arch-aware so far
 
 `cmd_health`'s boot-trigger drift check (handler check 6) and
@@ -91,14 +130,15 @@ check alongside the mkinitcpio one.
 ## Suggested order
 
 1. ~~**Debian/Ubuntu boot trigger** via initramfs-tools~~ — **implemented**
-   (keyscript + build hook, see above). **Next: validate it in a Debian VM** and
-   then auto-edit `/etc/crypttab` from `install-luks-trigger` once proven.
-2. **Fedora boot trigger** via a dracut module (sources the same
-   `initramfs/duress-boot-lib`; resolves the device from `rd.luks.uuid=`).
+   (keyscript + build hook). **Validate in a Debian VM**, then auto-edit
+   `/etc/crypttab` from `install-luks-trigger` once proven.
+2. ~~**Fedora boot trigger** via a dracut module~~ — **implemented** (module +
+   hook on the shared core, resolves `rd.luks.uuid=`). **Validate in a Fedora
+   VM**, settling the hook-stage question above.
 3. **Per-distro update-survival guard** for each.
 4. **`.deb` and `.rpm` packaging** (postinst enables `duressd.service` +
    `duressd-health.timer`, matching `install.sh`).
-5. **Port the golden/e2e builder** to debootstrap so the boot trigger is
+5. **Port the golden/e2e builder** to debootstrap/mock so the boot trigger is
    CI-tested per distro, not just unit-tested.
 
 ## Invariants a port must not break

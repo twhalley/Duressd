@@ -1,0 +1,87 @@
+#!/bin/sh
+# shellcheck shell=dash
+# duressd dracut runtime hook. UNVALIDATED: validate on a real dracut boot (in a
+# VM) before relying on it.
+#
+# Resolves the LUKS root from rd.luks.uuid= / rd.luks.name= (dracut's cmdline),
+# prompts, and the DURESS passphrase wipes + powers off; a real passphrase opens
+# the volume itself (as dracut's luks-<uuid> mapper) so the crypt module's unlock
+# is satisfied. Mirrors the Arch runtime hook. Fail-safe: returns (letting the
+# normal crypt unlock proceed) if the shared core/oracle/device is missing, or if
+# the volume is already open.
+
+# dracut helpers (getargs); present in the dracut initramfs.
+# shellcheck disable=SC1091
+[ -e /lib/dracut-lib.sh ] && . /lib/dracut-lib.sh
+
+# Shared destruction/preview core (single audited copy), baked at /duress-boot-lib.
+# shellcheck disable=SC1091
+[ -f /duress-boot-lib ] && . /duress-boot-lib
+
+[ -f /duress-oracle.luks ] || return 0
+command -v _duress_destroy >/dev/null 2>&1 || return 0
+command -v cryptsetup >/dev/null 2>&1 || return 0
+
+# Resolve the LUKS UUID + desired mapper name from the kernel cmdline.
+_uuid=""; _namearg=""
+if command -v getargs >/dev/null 2>&1; then
+    _uuid=$(getargs rd.luks.uuid= 2>/dev/null | awk '{print $1}')
+    _namearg=$(getargs rd.luks.name= 2>/dev/null | awk '{print $1}')
+else
+    for _t in $(cat /proc/cmdline 2>/dev/null); do
+        case "$_t" in
+            rd.luks.uuid=*) _uuid="${_t#rd.luks.uuid=}" ;;
+            rd.luks.name=*) _namearg="${_t#rd.luks.name=}" ;;
+        esac
+    done
+fi
+_uuid="${_uuid#luks-}"          # dracut sometimes writes rd.luks.uuid=luks-<uuid>
+[ -n "$_uuid" ] || return 0
+
+_resolved="/dev/disk/by-uuid/$_uuid"
+_csname="luks-$_uuid"
+case "$_namearg" in
+    "$_uuid="*) _csname="${_namearg#*=}" ;;   # rd.luks.name=<uuid>=<name> overrides
+esac
+
+# Wait briefly for the backing device (udev).
+_i=0
+while [ ! -b "$_resolved" ] && [ "$_i" -lt 20 ]; do sleep 0.5; _i=$((_i + 1)); done
+[ -b "$_resolved" ] || return 0
+
+# Already unlocked (crypt beat us, or a re-entry) → nothing to do.
+[ -e "/dev/mapper/$_csname" ] && return 0
+
+_dryrun=0; _duress_is_dryrun && _dryrun=1
+_tries=0
+while [ "$_tries" -lt 3 ]; do
+    printf 'A passphrase is required to access the %s volume:\n' "$_csname" > /dev/console 2>/dev/null
+    printf 'Enter passphrase for %s: ' "$_resolved" > /dev/console 2>/dev/null
+    stty -echo < /dev/console 2>/dev/null
+    read -r _pass < /dev/console
+    stty echo < /dev/console 2>/dev/null
+    printf '\n' > /dev/console 2>/dev/null
+
+    # DURESS passphrase? (matches the baked Argon2id oracle — identical test to
+    # the Arch/Debian hooks).
+    if printf '%s' "$_pass" | cryptsetup open --test-passphrase \
+            --key-file=- /duress-oracle.luks >/dev/null 2>&1; then
+        _duress_destroy "$_resolved" "$_dryrun"
+        if [ "$_dryrun" = 1 ]; then
+            _tries=$((_tries + 1)); continue   # dry run: re-prompt so a normal pass boots
+        fi
+        sleep 1
+        poweroff -f
+    fi
+
+    # Normal: open the volume ourselves so the crypt module finds it active.
+    if printf '%s' "$_pass" | cryptsetup open "$_resolved" "$_csname" \
+            --key-file=- >/dev/null 2>&1; then
+        return 0
+    fi
+    printf 'Incorrect passphrase.\n\n' > /dev/console 2>/dev/null
+    _tries=$((_tries + 1))
+done
+
+# Give up: let the normal crypt unlock try.
+return 0
