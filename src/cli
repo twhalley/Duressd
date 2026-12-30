@@ -1057,11 +1057,68 @@ cmd_install_ssh_trigger() {
     fi
 }
 
+# ── Debian/Ubuntu (initramfs-tools) LUKS duress trigger ───────────────────────
+# UNVALIDATED: written against the initramfs-tools crypttab-keyscript mechanism
+# but NOT yet tested on a real Debian/Ubuntu boot — validate in a VM before
+# relying on it. Integration model: a crypttab `keyscript=` prompts at boot; the
+# DURESS passphrase wipes + powers off, any real passphrase is emitted on stdout
+# for cryptsetup to unlock normally. The build hook bakes the shared core, the
+# oracle and the depth/progress flags. The one boot-critical edit — adding
+# `keyscript=` to /etc/crypttab — is left MANUAL on this unvalidated path: a wrong
+# auto-edit of a boot config could make the system unbootable.
+_install_luks_initramfs_tools() {
+    local depth="$1" show_progress="$2"
+    local cfgdir="${DURESSD_CFGDIR:-/etc/duressd}"
+    local src="${DURESSD_INITRAMFS_SRC:-/usr/local/lib/duressd/initramfs}"
+    local hookdst="${DURESSD_INITRAMFSTOOLS_HOOKS:-/etc/initramfs-tools/hooks}"
+    local ksdst="${DURESSD_KEYSCRIPT_DIR:-/lib/cryptsetup/scripts}"
+    local libdst="${DURESSD_INITRAMFSTOOLS_LIBDIR:-/usr/local/lib/duressd/initramfs}"
+    local crypttab="${DURESSD_CRYPTTAB:-/etc/crypttab}"
+
+    section "Install LUKS duress-passphrase trigger (initramfs-tools / Debian)"
+    warn "This Debian/Ubuntu path is UNVALIDATED — verify it in a VM before relying on it."
+    [[ -f "$cfgdir/passphrase.luks" ]] || {
+        bad "No custom duress passphrase configured."
+        info "Run: duressd configure   (choose the 'custom' passphrase type)"; return 1; }
+    [[ -f "$src/duress-keyscript" && -f "$src/initramfs-tools-hook" && -f "$src/duress-boot-lib" ]] || {
+        bad "Port templates missing in $src — reinstall duressd (install.sh)."; return 1; }
+
+    install -Dm644 "$src/duress-boot-lib"      "$libdst/duress-boot-lib"
+    install -Dm755 "$src/duress-keyscript"     "$ksdst/duress"
+    install -Dm755 "$src/initramfs-tools-hook" "$hookdst/duress"
+    good "Installed the initramfs-tools build hook, keyscript, and shared core."
+
+    echo >&2
+    warn "Two MANUAL steps remain (an unvalidated auto-edit is kept away from your boot config):"
+    info "  1. Add  keyscript=$ksdst/duress  to the OPTIONS of your root LUKS entry in $crypttab, e.g.:"
+    info "       cryptroot UUID=… none luks,keyscript=$ksdst/duress"
+    info "  2. Set BOOT_WIPE_DEPTH=$depth in $cfgdir/config (via 'duressd configure'), then rebuild:"
+    info "       sudo update-initramfs -u"
+    warn "VERIFY first with a 'duressd.dryrun' kernel-cmdline boot entry — it PREVIEWS the wipe and destroys nothing."
+    return 0
+}
+
+_uninstall_luks_initramfs_tools() {
+    local hookdst="${DURESSD_INITRAMFSTOOLS_HOOKS:-/etc/initramfs-tools/hooks}"
+    local ksdst="${DURESSD_KEYSCRIPT_DIR:-/lib/cryptsetup/scripts}"
+    local libdst="${DURESSD_INITRAMFSTOOLS_LIBDIR:-/usr/local/lib/duressd/initramfs}"
+    local crypttab="${DURESSD_CRYPTTAB:-/etc/crypttab}"
+
+    section "Remove LUKS duress-passphrase trigger (initramfs-tools / Debian)"
+    rm -f "$hookdst/duress" "$ksdst/duress" "$libdst/duress-boot-lib"
+    good "Removed the initramfs-tools build hook, keyscript, and shared core."
+    warn "Finish MANUALLY — the trigger still fires until you do:"
+    info "  1. Remove  keyscript=$ksdst/duress  from your root entry in $crypttab."
+    info "  2. Rebuild the initramfs:   sudo update-initramfs -u"
+    return 0
+}
+
 # ── install a LUKS duress-passphrase trigger (initramfs) ──────────────────────
 # Installs a mkinitcpio hook so a DURESS passphrase at the boot-time LUKS unlock
 # prompt destroys the header instead of unlocking, then powers off. The duress
 # passphrase is the custom passphrase from `duressd configure`. Fail-safe: the
 # hook falls through to the normal `encrypt` unlock if anything is off.
+# (Debian/Ubuntu with initramfs-tools is routed to the helper above.)
 cmd_install_luks_trigger() {
     local cfgdir="${DURESSD_CFGDIR:-/etc/duressd}"
     local src="${DURESSD_INITRAMFS_SRC:-/usr/local/lib/duressd/initramfs}"
@@ -1086,6 +1143,18 @@ cmd_install_luks_trigger() {
         esac
     done
 
+    # ── initramfs generator routing ─────────────────────────────────────────────
+    # The body below is the mkinitcpio (Arch) integration. On a system with
+    # initramfs-tools (Debian/Ubuntu) and no mkinitcpio, use that integration
+    # instead. dracut (Fedora) is not supported yet — see docs/PORTING.md.
+    if ! command -v mkinitcpio >/dev/null 2>&1 && command -v update-initramfs >/dev/null 2>&1; then
+        if [[ "$action" == uninstall ]]; then
+            _uninstall_luks_initramfs_tools; return $?
+        fi
+        case "$depth" in header|traces|full) ;; *) bad "--depth must be header|traces|full"; return 1 ;; esac
+        _install_luks_initramfs_tools "$depth" "$show_progress"; return $?
+    fi
+
     # ── uninstall: cleanly remove the boot hook, whatever position it's in ──────
     if [[ "$action" == uninstall ]]; then
         section "Remove LUKS duress-passphrase trigger (initramfs)"
@@ -1107,7 +1176,7 @@ cmd_install_luks_trigger() {
         else
             info "'duress' not present in $mkconf HOOKS — nothing to remove there"
         fi
-        rm -f "$instdir/duress" "$hookdir/duress"
+        rm -f "$instdir/duress" "$hookdir/duress" "$hookdir/duress-boot-lib"
         good "Removed initramfs hook files"
         if [[ -z "${DURESSD_NO_MKINITCPIO:-}" ]]; then
             info "Regenerating initramfs (mkinitcpio -P) — the duress hook + baked oracle are now gone…"
@@ -1183,7 +1252,8 @@ cmd_install_luks_trigger() {
 
     install -Dm644 "$src/duress-install-hook" "$instdir/duress"
     install -Dm755 "$src/duress-runtime-hook" "$hookdir/duress"
-    good "Installed initramfs hooks (build: $instdir/duress, runtime: $hookdir/duress)"
+    install -Dm644 "$src/duress-boot-lib"     "$hookdir/duress-boot-lib"
+    good "Installed initramfs hooks (build: $instdir/duress, runtime: $hookdir/duress, core: $hookdir/duress-boot-lib)"
 
     # Add 'duress' immediately before 'encrypt' in HOOKS (idempotent).
     if _boot_hooks_problem installed >/dev/null; then

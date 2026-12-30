@@ -1,0 +1,83 @@
+#!/bin/sh
+# duressd — Debian/Ubuntu crypttab keyscript (initramfs-tools). UNVALIDATED:
+# validate on a real Debian/Ubuntu boot (in a VM) before relying on it.
+#
+# Referenced from /etc/crypttab as the OPTIONS keyscript= of the root entry:
+#   <name> <source> none luks,keyscript=/lib/cryptsetup/scripts/duress
+#
+# cryptroot runs this to OBTAIN the key: we prompt at the console, and the DURESS
+# passphrase wipes + powers off, while any real passphrase is emitted on stdout
+# for cryptsetup to unlock normally. stdout carries ONLY the key — every prompt
+# and message goes to the console. Fail-safe: with the shared core or the oracle
+# absent we emit nothing and let cryptsetup fall back to its own prompt.
+# shellcheck shell=dash
+# shellcheck disable=SC3043  # busybox ash (the initramfs shell) supports `local`
+
+# The shared destruction/preview core (single audited copy), baked at
+# /duress-boot-lib by the build hook.
+# shellcheck disable=SC1091
+[ -f /duress-boot-lib ] && . /duress-boot-lib
+
+# Backing device + mapper name come from cryptroot via the environment.
+dev="${CRYPTTAB_SOURCE:-}"
+name="${CRYPTTAB_NAME:-root}"
+
+# Without the oracle, the shared core, or cryptsetup we cannot (and must not)
+# act — emit nothing so cryptsetup prompts and unlocks normally.
+if [ ! -f /duress-oracle.luks ] \
+   || ! command -v _duress_destroy >/dev/null 2>&1 \
+   || ! command -v cryptsetup >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Resolve UUID=/PARTUUID=/LABEL= forms to a device node so _duress_destroy can
+# walk to the parent disk (cryptroot usually resolves these already).
+resolved="$dev"
+case "$dev" in
+    UUID=*)     resolved="/dev/disk/by-uuid/${dev#UUID=}" ;;
+    PARTUUID=*) resolved="/dev/disk/by-partuuid/${dev#PARTUUID=}" ;;
+    LABEL=*)    resolved="/dev/disk/by-label/${dev#LABEL=}" ;;
+esac
+
+# Prompt at the console; stdout is reserved for the key cryptsetup reads.
+console=/dev/console
+[ -c "$console" ] || console=/dev/tty
+
+dryrun=0
+_duress_is_dryrun && dryrun=1
+
+tries=0
+while [ "$tries" -lt 3 ]; do
+    printf 'A passphrase is required to access the %s volume:\n' "$name" > "$console" 2>/dev/null
+    printf 'Enter passphrase for %s: ' "${resolved:-$name}" > "$console" 2>/dev/null
+    stty -echo < "$console" 2>/dev/null
+    read -r pass < "$console"
+    stty echo < "$console" 2>/dev/null
+    printf '\n' > "$console" 2>/dev/null
+
+    # DURESS passphrase? (matches the baked Argon2id oracle — identical test to the
+    # Arch runtime hook).
+    if printf '%s' "$pass" | cryptsetup open --test-passphrase \
+            --key-file=- /duress-oracle.luks >/dev/null 2>&1; then
+        # Real run → destroy everything (nothing is mounted yet) then power off.
+        # Dry run → preview in green and re-prompt so a normal unlock can boot.
+        _duress_destroy "$resolved" "$dryrun"
+        if [ "$dryrun" = 1 ]; then
+            tries=$((tries + 1)); continue
+        fi
+        sleep 1
+        poweroff -f
+    fi
+
+    # Normal: hand the passphrase to cryptsetup on stdout (no trailing newline).
+    # cryptroot verifies it against the real device and re-invokes us on failure.
+    if [ -n "$pass" ]; then
+        printf '%s' "$pass"
+        exit 0
+    fi
+    printf 'Incorrect passphrase.\n\n' > "$console" 2>/dev/null
+    tries=$((tries + 1))
+done
+
+# Give up: emit nothing — cryptsetup will prompt/fail on its own.
+exit 0

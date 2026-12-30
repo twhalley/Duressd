@@ -19,7 +19,7 @@ EOF
     done
     PATH="$SHIM:$PATH"
     # shellcheck disable=SC1090
-    source "$REPO_ROOT/initramfs/duress-runtime-hook"
+    source "$REPO_ROOT/initramfs/duress-boot-lib"
     CMDLINE="$(mktemp)"
     export DURESS_CMDLINE="$CMDLINE"
     # A fake efivarfs: the real run must never reach the host's firmware.

@@ -60,6 +60,16 @@ build() {
     add_file "$tmp" /duress-show-progress
     rm -f "$tmp"
 
+    # The shared boot-wipe core (single audited copy), sourced by the runtime hook
+    # at /duress-boot-lib. install-luks-trigger places it beside the hooks.
+    local lib="${DURESSD_BOOT_LIB:-/etc/initcpio/hooks/duress-boot-lib}"
+    if [[ -f "$lib" ]]; then
+        add_file "$lib" /duress-boot-lib
+    else
+        warning "duress: shared boot core $lib not found — boot duress trigger NOT armed"
+        return 0
+    fi
+
     add_runscript
 }
 

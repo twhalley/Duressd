@@ -19,7 +19,7 @@ EOF
     chmod +x "$SHIM/dd"
     PATH="$SHIM:$PATH"
     # shellcheck disable=SC1090
-    source "$REPO_ROOT/initramfs/duress-runtime-hook"
+    source "$REPO_ROOT/initramfs/duress-boot-lib"
 }
 teardown() { rm -rf "$SHIM"; rm -f "$DDLOG"; }
 
