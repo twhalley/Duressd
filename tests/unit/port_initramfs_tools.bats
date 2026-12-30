@@ -28,6 +28,29 @@ teardown() { teardown_stubs; }
     [ -x "$DURESSD_KEYSCRIPT_DIR/duress" ]
 }
 
+@test "install succeeds in the default layout where libdir == src (no self-copy)" {
+    # Regression: on a real install DURESSD_INITRAMFSTOOLS_LIBDIR defaults to the
+    # same dir as DURESSD_INITRAMFS_SRC, so a naive install(1) would try to copy
+    # the shared core onto itself and error out. The -ef guard must skip it.
+    printf 'oracle-bytes' > "$DURESSD_CFGDIR/passphrase.luks"
+    export DURESSD_INITRAMFSTOOLS_LIBDIR="$DURESSD_INITRAMFS_SRC"
+    run _install_luks_initramfs_tools traces ""
+    assert_ok
+    [ -f "$DURESSD_KEYSCRIPT_DIR/duress" ]
+    [ -f "$DURESSD_INITRAMFS_SRC/duress-boot-lib" ]   # original still there
+}
+
+@test "uninstall in the default layout keeps the install.sh-shipped shared core" {
+    # Mirror of the above: uninstall must not delete the original when
+    # libdir == src — only trigger-owned copies get removed.
+    printf 'oracle-bytes' > "$DURESSD_CFGDIR/passphrase.luks"
+    export DURESSD_INITRAMFSTOOLS_LIBDIR="$DURESSD_INITRAMFS_SRC"
+    _install_luks_initramfs_tools traces "" >/dev/null 2>&1
+    run _uninstall_luks_initramfs_tools
+    assert_ok
+    [ -f "$DURESSD_INITRAMFS_SRC/duress-boot-lib" ]   # shipped original preserved
+}
+
 @test "install prints the manual crypttab + update-initramfs steps" {
     printf 'oracle-bytes' > "$DURESSD_CFGDIR/passphrase.luks"
     run _install_luks_initramfs_tools full ""
