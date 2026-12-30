@@ -1,0 +1,64 @@
+#!/bin/bash
+# shellcheck disable=SC2154  # $initdir/$moddir are provided by dracut at install time
+# duressd dracut module (Fedora/RHEL/openSUSE). UNVALIDATED: validate on a real
+# dracut boot (in a VM) before relying on it.
+#
+# Installed at /usr/lib/dracut/modules.d/90duress/module-setup.sh. `dracut -f`
+# runs install() to bake the shared boot-wipe core, the Argon2id oracle, the
+# depth/progress flags, and the runtime hook that prompts for the LUKS passphrase
+# and runs the duress check before the root volume is unlocked. Mirrors the Arch
+# mkinitcpio build hook. Fail-safe: check() excludes the module when the oracle is
+# absent (no armed trigger), and the runtime hook falls through to the normal
+# crypt unlock if anything is off.
+#
+# NOTE (validate in the VM): the exact dracut HOOK STAGE that pre-empts the crypt
+# unlock depends on whether the initramfs uses systemd (Fedora default) or the
+# legacy crypt module. This first cut installs the hook in `pre-mount`; if the
+# duress prompt does not appear before the normal unlock, the stage must move
+# earlier (or integrate with systemd-cryptsetup). A wrong stage fails SAFE — the
+# normal unlock still works, the duress check just does not fire.
+
+# called by dracut
+check() {
+    [[ -f "${DURESSD_CFGDIR:-/etc/duressd}/passphrase.luks" ]] || return 1
+    require_binaries cryptsetup dd || return 1
+    return 0
+}
+
+# called by dracut — pull in the crypt module so its tools are present.
+depends() {
+    echo crypt
+    return 0
+}
+
+# called by dracut
+install() {
+    local cfgdir="${DURESSD_CFGDIR:-/etc/duressd}"
+    local lib="${DURESSD_BOOT_LIB:-/usr/local/lib/duressd/initramfs/duress-boot-lib}"
+
+    inst_multiple cryptsetup dd poweroff stty sync
+
+    # Shared destruction/preview core + the Argon2id oracle.
+    inst_simple "$lib" /duress-boot-lib
+    inst_simple "$cfgdir/passphrase.luks" /duress-oracle.luks
+
+    # Boot-wipe depth + progress flags, read from the config (same keys as the
+    # Arch/Debian build hooks; root isn't mounted at boot so bake them now).
+    local depth=traces show=false line
+    if [[ -f "$cfgdir/config" ]]; then
+        while IFS= read -r line; do
+            case "$line" in
+                BOOT_WIPE_DEPTH=header|BOOT_WIPE_DEPTH=fast) depth=header ;;
+                BOOT_WIPE_DEPTH=traces)                      depth=traces ;;
+                BOOT_WIPE_DEPTH=full)                        depth=full ;;
+                BOOT_WIPE_SHOW_PROGRESS=true|BOOT_WIPE_SHOW_PROGRESS=1|BOOT_WIPE_SHOW_PROGRESS=yes) show=true ;;
+                BOOT_WIPE_SHOW_PROGRESS=false|BOOT_WIPE_SHOW_PROGRESS=0|BOOT_WIPE_SHOW_PROGRESS=no)  show=false ;;
+            esac
+        done < "$cfgdir/config"
+    fi
+    printf '%s\n' "$depth" > "$initdir/duress-wipe-depth"
+    printf '%s\n' "$show"  > "$initdir/duress-show-progress"
+
+    # Runtime hook (see the stage NOTE above).
+    inst_hook pre-mount 10 "$moddir/duress-hook.sh"
+}

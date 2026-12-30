@@ -276,6 +276,12 @@ cmd_install() {
             install -Dm755 "${_dir}/initramfs/duress-keyscript" "$LIBDIR/initramfs/duress-keyscript"
         [[ -f "${_dir}/initramfs/initramfs-tools-hook" ]] && \
             install -Dm755 "${_dir}/initramfs/initramfs-tools-hook" "$LIBDIR/initramfs/initramfs-tools-hook"
+        # Fedora/RHEL/openSUSE (dracut) templates — used by install-luks-trigger
+        # on a dracut system (no mkinitcpio, no update-initramfs).
+        [[ -f "${_dir}/initramfs/dracut-module-setup" ]] && \
+            install -Dm755 "${_dir}/initramfs/dracut-module-setup" "$LIBDIR/initramfs/dracut-module-setup"
+        [[ -f "${_dir}/initramfs/dracut-duress-hook" ]] && \
+            install -Dm755 "${_dir}/initramfs/dracut-duress-hook" "$LIBDIR/initramfs/dracut-duress-hook"
         # These are only templates: an already-installed boot trigger keeps running
         # the old hook until it is installed again and the initramfs rebuilt.
         local _ic="${DURESSD_INITCPIO_HOOKS:-/etc/initcpio/hooks}/duress"

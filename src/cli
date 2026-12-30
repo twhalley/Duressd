@@ -1113,6 +1113,73 @@ _uninstall_luks_initramfs_tools() {
     return 0
 }
 
+# ── Fedora/RHEL/openSUSE (dracut) LUKS duress trigger ─────────────────────────
+# UNVALIDATED: written against the dracut module API but NOT yet booted on real
+# dracut — validate in a VM (procedure in docs/PORTING.md) before relying on it.
+# Unlike Debian this is fully automatic: the module's check() auto-includes it
+# when the oracle is present and the hook resolves the device from the existing
+# rd.luks.uuid= cmdline, so there is no crypttab edit. We bake BOOT_WIPE_DEPTH
+# into the config, install the module, and rebuild with `dracut -f`.
+_install_luks_dracut() {
+    local depth="$1" show_progress="$2"
+    local cfgdir="${DURESSD_CFGDIR:-/etc/duressd}"
+    local cfgfile="$cfgdir/config"
+    local src="${DURESSD_INITRAMFS_SRC:-/usr/local/lib/duressd/initramfs}"
+    local moddst="${DURESSD_DRACUT_MODULES:-/usr/lib/dracut/modules.d}/90duress"
+    local libdst="${DURESSD_DRACUT_LIBDIR:-/usr/local/lib/duressd/initramfs}"
+
+    section "Install LUKS duress-passphrase trigger (dracut / Fedora)"
+    warn "This Fedora/dracut path is UNVALIDATED — verify it in a VM before relying on it."
+    [[ -f "$cfgdir/passphrase.luks" ]] || {
+        bad "No custom duress passphrase configured."
+        info "Run: duressd configure   (choose the 'custom' passphrase type)"; return 1; }
+    [[ -f "$src/dracut-module-setup" && -f "$src/dracut-duress-hook" && -f "$src/duress-boot-lib" ]] || {
+        bad "Port templates missing in $src — reinstall duressd (install.sh)."; return 1; }
+
+    install -Dm644 "$src/duress-boot-lib"      "$libdst/duress-boot-lib"
+    install -Dm755 "$src/dracut-module-setup"  "$moddst/module-setup.sh"
+    install -Dm755 "$src/dracut-duress-hook"   "$moddst/duress-hook.sh"
+    good "Installed the dracut module ($moddst) and shared core."
+
+    # Record the chosen depth (+ progress) so the module bakes them at dracut -f.
+    if [[ -f "$cfgfile" ]]; then
+        if grep -qE '^BOOT_WIPE_DEPTH=' "$cfgfile"; then
+            sed -i -E "s/^BOOT_WIPE_DEPTH=.*/BOOT_WIPE_DEPTH=$depth/" "$cfgfile"
+        else
+            printf 'BOOT_WIPE_DEPTH=%s\n' "$depth" >> "$cfgfile"
+        fi
+    fi
+
+    if [[ -z "${DURESSD_NO_DRACUT:-}" ]]; then
+        info "Rebuilding the initramfs (dracut -f) so the duress trigger is baked in…"
+        dracut -f >/dev/null || { bad "dracut -f failed — review the output"; return 1; }
+        good "Initramfs rebuilt — the boot-time duress trigger is armed."
+    else
+        warn "Skipped dracut rebuild (DURESSD_NO_DRACUT) — run: sudo dracut -f"
+    fi
+    warn "VERIFY first with a 'duressd.dryrun' kernel-cmdline boot entry — it PREVIEWS the wipe and destroys nothing."
+    return 0
+}
+
+_uninstall_luks_dracut() {
+    local moddst="${DURESSD_DRACUT_MODULES:-/usr/lib/dracut/modules.d}/90duress"
+    local libdst="${DURESSD_DRACUT_LIBDIR:-/usr/local/lib/duressd/initramfs}"
+
+    section "Remove LUKS duress-passphrase trigger (dracut / Fedora)"
+    rm -rf "$moddst"
+    rm -f "$libdst/duress-boot-lib"
+    good "Removed the dracut module and shared core."
+    if [[ -z "${DURESSD_NO_DRACUT:-}" ]]; then
+        info "Rebuilding the initramfs (dracut -f) — the duress trigger is now gone…"
+        dracut -f >/dev/null || { bad "dracut -f failed — review the output"; return 1; }
+        good "Initramfs regenerated — the boot-time duress trigger is removed."
+    else
+        warn "Skipped dracut rebuild (DURESSD_NO_DRACUT) — run: sudo dracut -f"
+    fi
+    warn "TEST normal unlock on the NEXT reboot."
+    return 0
+}
+
 # ── install a LUKS duress-passphrase trigger (initramfs) ──────────────────────
 # Installs a mkinitcpio hook so a DURESS passphrase at the boot-time LUKS unlock
 # prompt destroys the header instead of unlocking, then powers off. The duress
@@ -1144,15 +1211,20 @@ cmd_install_luks_trigger() {
     done
 
     # ── initramfs generator routing ─────────────────────────────────────────────
-    # The body below is the mkinitcpio (Arch) integration. On a system with
-    # initramfs-tools (Debian/Ubuntu) and no mkinitcpio, use that integration
-    # instead. dracut (Fedora) is not supported yet — see docs/PORTING.md.
-    if ! command -v mkinitcpio >/dev/null 2>&1 && command -v update-initramfs >/dev/null 2>&1; then
-        if [[ "$action" == uninstall ]]; then
-            _uninstall_luks_initramfs_tools; return $?
+    # The body below is the mkinitcpio (Arch) integration. Without mkinitcpio,
+    # route to whichever generator is present: initramfs-tools (Debian/Ubuntu) or
+    # dracut (Fedora/RHEL/openSUSE). See docs/PORTING.md.
+    if ! command -v mkinitcpio >/dev/null 2>&1; then
+        if command -v update-initramfs >/dev/null 2>&1; then
+            [[ "$action" == uninstall ]] && { _uninstall_luks_initramfs_tools; return $?; }
+            case "$depth" in header|traces|full) ;; *) bad "--depth must be header|traces|full"; return 1 ;; esac
+            _install_luks_initramfs_tools "$depth" "$show_progress"; return $?
+        elif command -v dracut >/dev/null 2>&1; then
+            [[ "$action" == uninstall ]] && { _uninstall_luks_dracut; return $?; }
+            case "$depth" in header|traces|full) ;; *) bad "--depth must be header|traces|full"; return 1 ;; esac
+            _install_luks_dracut "$depth" "$show_progress"; return $?
         fi
-        case "$depth" in header|traces|full) ;; *) bad "--depth must be header|traces|full"; return 1 ;; esac
-        _install_luks_initramfs_tools "$depth" "$show_progress"; return $?
+        # neither generator present → the mkinitcpio guard below refuses cleanly
     fi
 
     # ── uninstall: cleanly remove the boot hook, whatever position it's in ──────
