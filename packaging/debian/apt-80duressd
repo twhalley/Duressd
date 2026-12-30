@@ -1,0 +1,7 @@
+// Installed by the duressd package to /etc/apt/apt.conf.d/80duressd.
+// After every successful apt/dpkg transaction (kernel, cryptsetup or initramfs-
+// tools upgrades included) run the duressd update guard. It warns — and always
+// exits 0 — if the boot-time duress trigger looks silently dropped, so a routine
+// `apt upgrade` cannot disarm the duress wipe without you noticing. Silent when
+// no trigger is installed or nothing drifted.
+DPkg::Post-Invoke-Success { "if [ -x /usr/local/lib/duressd/duressd-update-guard ]; then /usr/local/lib/duressd/duressd-update-guard || true; fi"; };

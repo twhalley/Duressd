@@ -11,8 +11,10 @@ Ubuntu, Fedora, or others is a checklist rather than an archaeology dig.
 > (`initramfs/duress-boot-lib`) sourced by all three. Each path was booted in a
 > VM with `duressd.dryrun`: the duress passphrase previews in green and wipes
 > nothing, then the normal passphrase unlocks and boots (Debian 13 encrypted-LVM;
-> Fedora 45 encrypted-LVM). Still to do: per-distro update guard,
-> debootstrap/mock builders, and `.deb`/`.rpm` packaging.
+> Fedora 45 encrypted-LVM). **`.deb` + `.rpm` packaging and the per-distro
+> update-survival guard are now done** (`make deb` / `make rpm`; see
+> `packaging/README.md`). Still to do: debootstrap/mock golden builders so the
+> boot trigger is CI-tested per distro.
 
 ## What is already portable
 
@@ -37,10 +39,10 @@ per-distro work beyond ensuring the packages are installed:
 | Component | Arch mechanism | Debian/Ubuntu | Fedora/RHEL |
 |-----------|----------------|---------------|-------------|
 | **Boot trigger** (initramfs duress passphrase) | mkinitcpio: `/etc/initcpio/{install,hooks}/duress`, `HOOKS=(… duress encrypt …)` in `/etc/mkinitcpio.conf`, rebuilt with `mkinitcpio -P` | **initramfs-tools** — *VM-validated*: crypttab `keyscript=`, build hook `/etc/initramfs-tools/hooks/duress`, `update-initramfs -u` | **dracut** — *VM-validated*: module `/usr/lib/dracut/modules.d/90duress/` (sources the shared core, resolves `rd.luks.uuid=`); on systemd initramfs a oneshot `Before=cryptsetup-pre.target`, rebuilt with `dracut -f` |
-| **Update-survival guard** (re-warn if a kernel/initramfs update drops the hook) | pacman `PostTransaction` hook (`/usr/share/libalpm/hooks/`) → `src/duressd-update-guard` | `/etc/kernel/postinst.d/` drop-in, or an apt hook | `kernel-install` plugin, or a dnf `%posttrans` |
+| **Update-survival guard** (re-warn if a kernel/initramfs update drops the hook) | pacman `PostTransaction` hook (`pacman/duressd-update-guard.hook`) → `src/duressd-update-guard` | **done**: apt `DPkg::Post-Invoke-Success` (`/etc/apt/apt.conf.d/80duressd`) → the same guard | **done**: rpm `%transfiletriggerin -- /boot` → the same guard |
 | **initramfs image path / list tool** | `/boot/initramfs-linux.img`, `lsinitcpio -l` | `/boot/initrd.img-$(uname -r)`, `lsinitramfs` | `/boot/initramfs-$(uname -r).img`, `lsinitrd` |
 | **Test-image / golden builder** | `pacstrap` (`tests/physical/build-laptop-image.sh`, `tests/e2e/*`) | `debootstrap` | `dnf --installroot` / `mock` |
-| **Packaging** | `install.sh` (and a future `PKGBUILD` / AUR) | `.deb` (`debian/` + `dpkg-buildpackage`) | `.rpm` (`.spec`) |
+| **Packaging** | `install.sh` (and a future `PKGBUILD` / AUR) | **done**: `.deb` via `make deb` (`packaging/debian/` + `dpkg-deb`) | **done**: `.rpm` via `make rpm` (`packaging/rpm/duressd.spec`) |
 
 ### Debian/Ubuntu boot trigger (VM-validated)
 
@@ -149,9 +151,12 @@ check alongside the mkinitcpio one.
 2. ~~**Fedora boot trigger** via a dracut module~~ — **done, VM-validated** (module
    on the shared core, resolves `rd.luks.uuid=`; on a systemd initramfs a oneshot
    ordered `Before=cryptsetup-pre.target`, since `pre-mount` is too late there).
-3. **Per-distro update-survival guard** for each.
-4. **`.deb` and `.rpm` packaging** (postinst enables `duressd.service` +
-   `duressd-health.timer`, matching `install.sh`).
+3. ~~**Per-distro update-survival guard**~~ — **done**: the guard
+   (`src/duressd-update-guard`) is now generator-aware and wired via an apt hook
+   (Debian) and an rpm file trigger (Fedora); see `packaging/`.
+4. ~~**`.deb` and `.rpm` packaging**~~ — **done**: `make deb` / `make rpm` (both
+   enable `duressd.service` + `duressd-health.timer`, matching `install.sh`); see
+   `packaging/README.md`.
 5. **Port the golden/e2e builder** to debootstrap/mock so the boot trigger is
    CI-tested per distro, not just unit-tested.
 
