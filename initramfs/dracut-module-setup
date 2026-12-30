@@ -11,12 +11,13 @@
 # absent (no armed trigger), and the runtime hook falls through to the normal
 # crypt unlock if anything is off.
 #
-# NOTE (validate in the VM): the exact dracut HOOK STAGE that pre-empts the crypt
-# unlock depends on whether the initramfs uses systemd (Fedora default) or the
-# legacy crypt module. This first cut installs the hook in `pre-mount`; if the
-# duress prompt does not appear before the normal unlock, the stage must move
-# earlier (or integrate with systemd-cryptsetup). A wrong stage fails SAFE — the
-# normal unlock still works, the duress check just does not fire.
+# STAGE: the stage that pre-empts the crypt unlock depends on whether the
+# initramfs uses systemd. A systemd initramfs (Fedora/RHEL/openSUSE default)
+# unlocks the root via systemd-cryptsetup@ at cryptsetup.target, long before the
+# pre-mount hook — so there the duress check runs as a oneshot ordered
+# Before=cryptsetup-pre.target (duressd-boot-gate.service). Legacy non-systemd
+# dracut keeps the pre-mount hook. Either way it fails SAFE: if the gate/hook
+# exits without acting, the normal unlock still runs.
 
 # called by dracut
 check() {
@@ -36,7 +37,7 @@ install() {
     local cfgdir="${DURESSD_CFGDIR:-/etc/duressd}"
     local lib="${DURESSD_BOOT_LIB:-/usr/local/lib/duressd/initramfs/duress-boot-lib}"
 
-    inst_multiple cryptsetup dd poweroff stty sync
+    inst_multiple cryptsetup dd poweroff stty sync efibootmgr
 
     # Shared destruction/preview core + the Argon2id oracle.
     inst_simple "$lib" /duress-boot-lib
@@ -59,6 +60,21 @@ install() {
     printf '%s\n' "$depth" > "$initdir/duress-wipe-depth"
     printf '%s\n' "$show"  > "$initdir/duress-show-progress"
 
-    # Runtime hook (see the stage NOTE above).
-    inst_hook pre-mount 10 "$moddir/duress-hook.sh"
+    # Runtime gate. On a systemd initramfs (the Fedora/RHEL/openSUSE default)
+    # systemd-cryptsetup@ unlocks the root at cryptsetup.target, long before the
+    # pre-mount hook stage — so the duress check runs instead as a oneshot
+    # ordered Before=cryptsetup-pre.target (validated in the project VM). The gate
+    # wrapper sources the SAME hook logic the pre-mount path uses, so there is one
+    # audited copy. Legacy non-systemd dracut keeps the pre-mount hook.
+    if dracut_module_included "systemd"; then
+        inst_simple "$moddir/duress-hook.sh" /duress-dracut-hook
+        inst_script "$moddir/duressd-boot-gate" /bin/duressd-boot-gate
+        inst_simple "$moddir/duressd-boot-gate.service" \
+            "$systemdsystemunitdir/duressd-boot-gate.service"
+        mkdir -p "$initdir$systemdsystemunitdir/cryptsetup.target.wants"
+        ln -sf ../duressd-boot-gate.service \
+            "$initdir$systemdsystemunitdir/cryptsetup.target.wants/duressd-boot-gate.service"
+    else
+        inst_hook pre-mount 10 "$moddir/duress-hook.sh"
+    fi
 }

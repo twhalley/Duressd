@@ -1151,6 +1151,12 @@ _install_luks_dracut() {
         install -Dm644 "$src/duress-boot-lib" "$libdst/duress-boot-lib"
     install -Dm755 "$src/dracut-module-setup"  "$moddst/module-setup.sh"
     install -Dm755 "$src/dracut-duress-hook"   "$moddst/duress-hook.sh"
+    # systemd-initramfs gate (wrapper + unit); module-setup.sh installs them only
+    # when the initramfs is systemd-based, so ship them when present.
+    [[ -f "$src/duressd-boot-gate" ]] && \
+        install -Dm755 "$src/duressd-boot-gate" "$moddst/duressd-boot-gate"
+    [[ -f "$src/duressd-boot-gate.service" ]] && \
+        install -Dm644 "$src/duressd-boot-gate.service" "$moddst/duressd-boot-gate.service"
     good "Installed the dracut module ($moddst) and shared core."
 
     # Record the chosen depth (+ progress) so the module bakes them at dracut -f.
