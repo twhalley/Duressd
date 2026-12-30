@@ -32,6 +32,7 @@ SHELL_SOURCES := src/handler src/daemon src/cli src/duressd-update-guard install
                  initramfs/duress-boot-lib initramfs/duress-keyscript \
                  initramfs/initramfs-tools-hook \
                  initramfs/dracut-module-setup initramfs/dracut-duress-hook \
+                 initramfs/duressd-boot-gate \
                  tests/iso/build.sh tests/iso/overlay/airootfs/usr/local/bin/duressd-selftest \
                  tests/e2e/build-luks-duress.sh tests/e2e/luks-duress-test.sh \
                  tests/vm/golden-vm.sh tests/vm/golden-inside.sh \

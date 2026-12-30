@@ -282,6 +282,10 @@ cmd_install() {
             install -Dm755 "${_dir}/initramfs/dracut-module-setup" "$LIBDIR/initramfs/dracut-module-setup"
         [[ -f "${_dir}/initramfs/dracut-duress-hook" ]] && \
             install -Dm755 "${_dir}/initramfs/dracut-duress-hook" "$LIBDIR/initramfs/dracut-duress-hook"
+        [[ -f "${_dir}/initramfs/duressd-boot-gate" ]] && \
+            install -Dm755 "${_dir}/initramfs/duressd-boot-gate" "$LIBDIR/initramfs/duressd-boot-gate"
+        [[ -f "${_dir}/initramfs/duressd-boot-gate.service" ]] && \
+            install -Dm644 "${_dir}/initramfs/duressd-boot-gate.service" "$LIBDIR/initramfs/duressd-boot-gate.service"
         # These are only templates: an already-installed boot trigger keeps running
         # the old hook until it is installed again and the initramfs rebuilt.
         local _ic="${DURESSD_INITCPIO_HOOKS:-/etc/initcpio/hooks}/duress"

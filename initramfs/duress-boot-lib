@@ -120,15 +120,18 @@ _duress_clear_boot_entries() {
 # GPT) + UEFI boot entries + depth wipe. Returns 0 always.
 _duress_destroy() {
     local resolved="$1" dryrun="$2"
-    local real part pdir disk dbase pstart psize dsize depth show sp
+    local real part pdir ppar disk dbase pstart psize dsize depth show sp
     # Canonicalise (see run_hook) so the parent-disk walk works for by-uuid symlinks.
     real=$(readlink -f "$resolved" 2>/dev/null); [ -n "$real" ] || real="$resolved"
     part="${real#/dev/}"; disk="$real"
     if [ -f "/sys/class/block/$part/partition" ]; then
         pdir=$(readlink -f "/sys/class/block/$part" 2>/dev/null)
-        [ -n "$pdir" ] && disk="/dev/$(basename "$(dirname "$pdir")")"
+        # Parent-disk name without basename/dirname (absent from some initramfs,
+        # e.g. a dracut systemd initramfs): strip the trailing component, then the
+        # leading path.  /sys/.../block/sda/sda3 -> sda.
+        if [ -n "$pdir" ]; then ppar="${pdir%/*}"; disk="/dev/${ppar##*/}"; fi
     fi
-    dbase=$(basename "$disk")
+    dbase="${disk##*/}"
     pstart=$(cat "/sys/class/block/$part/start" 2>/dev/null || echo 0)
     psize=$(cat "/sys/class/block/$part/size"  2>/dev/null || echo 0)
     dsize=$(cat "/sys/class/block/$dbase/size" 2>/dev/null || echo 0)

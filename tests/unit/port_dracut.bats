@@ -3,7 +3,8 @@
 # exercise _install_luks_dracut / _uninstall_luks_dracut directly via load_cli,
 # with every destination pointed at temp dirs and DURESSD_NO_DRACUT=1 so no real
 # `dracut -f` runs. They cover the module-placement + config + guard logic that
-# IS testable here; the boot-time hook behaviour needs a Fedora VM (UNVALIDATED).
+# IS testable here; the boot-time gate behaviour is validated on a Fedora VM
+# (systemd initramfs: a oneshot ordered Before=cryptsetup-pre.target).
 
 load '../lib/common'
 
@@ -25,6 +26,17 @@ teardown() { teardown_stubs; }
     [ -f "$DURESSD_DRACUT_MODULES/90duress/duress-hook.sh" ]
     [ -f "$DURESSD_DRACUT_LIBDIR/duress-boot-lib" ]
     [ -x "$DURESSD_DRACUT_MODULES/90duress/duress-hook.sh" ]
+}
+
+@test "install ships the systemd-gate wrapper + unit into the module dir" {
+    # module-setup.sh installs the gate only on a systemd initramfs, but the
+    # installer stages the wrapper + unit into the module dir so it can.
+    printf 'oracle-bytes' > "$DURESSD_CFGDIR/passphrase.luks"
+    run _install_luks_dracut traces ""
+    assert_ok
+    [ -f "$DURESSD_DRACUT_MODULES/90duress/duressd-boot-gate" ]
+    [ -x "$DURESSD_DRACUT_MODULES/90duress/duressd-boot-gate" ]
+    [ -f "$DURESSD_DRACUT_MODULES/90duress/duressd-boot-gate.service" ]
 }
 
 @test "install succeeds in the default layout where libdir == src (no self-copy)" {

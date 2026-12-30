@@ -1,0 +1,16 @@
+#!/bin/sh
+# duressd systemd-initramfs boot gate wrapper. UNVALIDATED outside the project VM.
+#
+# Fedora/RHEL/openSUSE build a systemd-based initramfs, where systemd-cryptsetup@
+# unlocks the root at cryptsetup.target — far earlier than dracut's pre-mount
+# hook stage. So on a systemd initramfs the duress check cannot run as a
+# pre-mount hook; it runs instead as a oneshot service ordered
+# Before=cryptsetup-pre.target (see duressd-boot-gate.service), which blocks every
+# systemd-cryptsetup@ unlock until this gate completes.
+#
+# The gate logic is the SAME single audited copy used by the legacy pre-mount
+# hook: we source it here so its `return` becomes this script's exit status (a
+# clean exit lets the normal systemd-cryptsetup unlock proceed — fail-safe).
+# shellcheck shell=dash
+# shellcheck disable=SC1091
+. /duress-dracut-hook

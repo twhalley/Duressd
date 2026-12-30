@@ -1,0 +1,25 @@
+[Unit]
+Description=duressd boot-time duress passphrase gate
+Documentation=https://github.com/twhalley/Duressd
+DefaultDependencies=no
+# Pull in + order ahead of cryptsetup-pre.target so this gate runs before any
+# systemd-cryptsetup@ unlock. All systemd-cryptsetup@ services are ordered
+# After=cryptsetup-pre.target, so blocking it here holds the root unlock until
+# the duress check has prompted.
+Wants=cryptsetup-pre.target
+Before=cryptsetup-pre.target
+After=systemd-udevd.service
+# No oracle baked in => no armed trigger => skip (normal unlock still runs).
+ConditionPathExists=/duress-oracle.luks
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/duressd-boot-gate
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal+console
+TTYPath=/dev/console
+
+[Install]
+WantedBy=cryptsetup.target
