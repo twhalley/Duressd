@@ -27,6 +27,28 @@ teardown() { teardown_stubs; }
     [ -x "$DURESSD_DRACUT_MODULES/90duress/duress-hook.sh" ]
 }
 
+@test "install succeeds in the default layout where libdir == src (no self-copy)" {
+    # Regression: on a real install DURESSD_DRACUT_LIBDIR defaults to the same
+    # dir as DURESSD_INITRAMFS_SRC, so a naive install(1) would copy the shared
+    # core onto itself and error. The -ef guard must skip it.
+    printf 'oracle-bytes' > "$DURESSD_CFGDIR/passphrase.luks"
+    export DURESSD_DRACUT_LIBDIR="$DURESSD_INITRAMFS_SRC"
+    run _install_luks_dracut traces ""
+    assert_ok
+    [ -f "$DURESSD_DRACUT_MODULES/90duress/module-setup.sh" ]
+    [ -f "$DURESSD_INITRAMFS_SRC/duress-boot-lib" ]   # original still there
+}
+
+@test "uninstall in the default layout keeps the install.sh-shipped shared core" {
+    printf 'oracle-bytes' > "$DURESSD_CFGDIR/passphrase.luks"
+    export DURESSD_DRACUT_LIBDIR="$DURESSD_INITRAMFS_SRC"
+    _install_luks_dracut traces "" >/dev/null 2>&1
+    run _uninstall_luks_dracut
+    assert_ok
+    [ ! -d "$DURESSD_DRACUT_MODULES/90duress" ]
+    [ -f "$DURESSD_INITRAMFS_SRC/duress-boot-lib" ]   # shipped original preserved
+}
+
 @test "install bakes BOOT_WIPE_DEPTH into the config for dracut -f" {
     printf 'oracle-bytes' > "$DURESSD_CFGDIR/passphrase.luks"
     run _install_luks_dracut header ""
