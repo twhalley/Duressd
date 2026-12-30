@@ -1,0 +1,20 @@
+Package: duressd
+Architecture: all
+Maintainer: twhalley <twhalley@users.noreply.github.com>
+Section: admin
+Priority: optional
+Homepage: https://github.com/twhalley/Duressd
+Depends: systemd, socat, cryptsetup, util-linux, dmsetup, openssl, coreutils
+Recommends: mdadm, efibootmgr, tpm2-tools
+Suggests: tor
+Description: LUKS duress-wipe service with a boot-time trigger
+ duressd arms a duress passphrase that erases LUKS key material (and, by
+ configuration, boot artefacts, TPM-sealed keys and the full device) instead of
+ unlocking. It can fire from the boot initramfs prompt, a local run, an SSH kill
+ switch, or a PAM login, and verifies the duress passphrase against an Argon2id
+ oracle so a normal unlock is never affected.
+ .
+ On Debian/Ubuntu the boot trigger integrates with initramfs-tools via a crypttab
+ keyscript; wire it up after install with: sudo duressd install-luks-trigger
+ (the one manual step — adding the printed keyscript= option to /etc/crypttab — is
+ left to you so a boot config is never auto-edited).

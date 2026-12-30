@@ -1,0 +1,25 @@
+#!/bin/sh
+# duressd .deb pre-remove: reverse any installed triggers WHILE the CLI still
+# exists (removing the binaries alone would orphan the initramfs/PAM/SSH edits),
+# then stop and disable the units. Each reversal is a clean no-op if that trigger
+# was never installed. Set DURESSD_KEEP_TRIGGERS=1 to skip the reversals.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ "${DURESSD_KEEP_TRIGGERS:-}" != 1 ] && [ -x /usr/local/bin/duressd ]; then
+            duressd install-luks-trigger  --uninstall 2>/dev/null || true
+            duressd install-login-trigger --uninstall 2>/dev/null || true
+            duressd install-ssh-trigger   --uninstall 2>/dev/null || true
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl disable --now duressd-health.timer 2>/dev/null || true
+            systemctl disable --now duressd.service 2>/dev/null || true
+        fi
+        ;;
+    upgrade)
+        : # keep triggers and the running daemon across an upgrade
+        ;;
+esac
+
+exit 0

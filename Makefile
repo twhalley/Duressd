@@ -10,6 +10,8 @@
 #   make vm-shell      interactive VM shell in THIS terminal (paste works)
 #   make iso           build a self-testing duressd ISO — needs sudo + archiso
 #   make verify-iso    build a live wipe-VERIFIER ISO (nmtui + repo baked in) — sudo + archiso
+#   make deb           build the .deb package (dpkg-deb)    — on Debian/Ubuntu
+#   make rpm           build the .rpm package (rpmbuild)    — on Fedora/RHEL
 #   make golden        build the bootable LUKS-at-boot golden image — sudo
 #   make golden-test   boot test: duress passphrase → wipe → won't boot — sudo
 #   make vm-golden     golden boot test INSIDE the VM (host untouched) — qemu + ISO=
@@ -24,6 +26,7 @@ SHELLCHECK ?= shellcheck
 BATS       ?= bats
 
 SHELL_SOURCES := src/handler src/daemon src/cli src/duressd-update-guard install.sh \
+                 packaging/stage.sh packaging/build-deb.sh packaging/build-rpm.sh \
                  tests/stubs/generic-stub tests/vm/auto.sh tests/vm/shell.sh \
                  tests/vm/inside.sh tests/vm/encrypted-e2e.sh tests/vm/tpm-e2e.sh \
                  tests/vm/ssh-e2e.sh tests/vm/tor-e2e.sh tests/vm/pam-e2e.sh \
@@ -41,10 +44,10 @@ SHELL_SOURCES := src/handler src/daemon src/cli src/duressd-update-guard install
                  tests/verify-iso/build.sh \
                  tests/verify-iso/overlay/airootfs/usr/local/bin/duressd-verify
 
-.PHONY: help lint unit test integration e2e vm vm-auto vm-shell iso verify-iso golden golden-test vm-golden phys-selftest test-all
+.PHONY: help lint unit test integration e2e vm vm-auto vm-shell iso verify-iso deb rpm golden golden-test vm-golden phys-selftest test-all
 
 help:
-	@sed -n '3,19p' $(MAKEFILE_LIST) | sed 's/^# \{0,1\}//'
+	@sed -n '3,21p' $(MAKEFILE_LIST) | sed 's/^# \{0,1\}//'
 
 lint:
 	@command -v $(SHELLCHECK) >/dev/null 2>&1 || { \
@@ -93,6 +96,12 @@ verify-iso:
 	  echo "building the verifier ISO needs root — re-running under sudo"; \
 	  sudo bash tests/verify-iso/build.sh; \
 	else bash tests/verify-iso/build.sh; fi
+
+deb:
+	@sh packaging/build-deb.sh
+
+rpm:
+	@sh packaging/build-rpm.sh
 
 golden:
 	@if [[ $$EUID -ne 0 ]]; then sudo bash tests/e2e/build-luks-duress.sh; \

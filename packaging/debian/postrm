@@ -1,0 +1,19 @@
+#!/bin/sh
+# duressd .deb post-remove: reload systemd after the units are gone. The private
+# /etc/duressd (duress oracle + config) is deliberately LEFT IN PLACE — purging a
+# security tool's config silently is worse than leaving it; remove it by hand with
+# `sudo rm -rf /etc/duressd` if you mean to, or `cryptsetup luksErase` the oracle.
+set -e
+
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        if [ "$1" = purge ] && [ -d /etc/duressd ]; then
+            echo "  duressd: /etc/duressd (config + duress oracle) left in place — remove manually if intended."
+        fi
+        ;;
+esac
+
+exit 0

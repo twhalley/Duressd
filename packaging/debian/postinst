@@ -1,0 +1,24 @@
+#!/bin/sh
+# duressd .deb post-install: create the private config dir, load and enable the
+# daemon + daily health timer. Mirrors install.sh's enable step.
+set -e
+
+case "$1" in
+    configure)
+        # Private config/oracle directory (root-only). Not shipped in the package
+        # so its mode/owner are guaranteed correct and it is never a conffile.
+        if [ ! -d /etc/duressd ]; then
+            install -d -m 0700 -o root -g root /etc/duressd
+        fi
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            systemctl enable --now duressd.service || true
+            systemctl enable --now duressd-health.timer || true
+        fi
+
+        echo "  duressd installed. Next:  sudo duressd configure   then   sudo duressd install-luks-trigger"
+        ;;
+esac
+
+exit 0
